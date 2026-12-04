@@ -3,19 +3,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/stashcoder42/stash-watcher/internal/pipeline"
 	"github.com/stashcoder42/stash-watcher/internal/stash"
+	"github.com/stashcoder42/stash-watcher/internal/status"
 	"github.com/stashcoder42/stash-watcher/internal/version"
 	"github.com/stashcoder42/stash-watcher/internal/watcher"
 )
@@ -33,11 +37,14 @@ const (
 	envIdentify       = "WATCH_IDENTIFY"
 	envDryRun         = "WATCH_DRY_RUN"
 	envConfigInterval = "WATCH_CONFIG_INTERVAL"
+	envHTTPAddr       = "WATCH_HTTP_ADDR"
+	envLogLevel       = "WATCH_LOG_LEVEL"
+	envLogFormat      = "WATCH_LOG_FORMAT"
 )
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Println("stash-watcher:", err)
+		slog.Error("exiting", "err", err)
 		os.Exit(1)
 	}
 }
@@ -62,6 +69,9 @@ func run() error {
 			return fmt.Errorf("%s: %w", envConfigInterval, err)
 		}
 	}
+	httpAddr := fs.String("http-addr", envOr(envHTTPAddr, ":9998"), "listen address for /healthz and /status (env "+envHTTPAddr+")")
+	logLevel := fs.String("log-level", envOr(envLogLevel, "info"), "log level: debug, info, warn or error (env "+envLogLevel+")")
+	logFormat := fs.String("log-format", envOr(envLogFormat, "text"), "log format: text (logfmt) or json (env "+envLogFormat+")")
 	fs.DurationVar(&configInterval, "config-interval", configInterval, "how often stash's configuration is re-read (env "+envConfigInterval+")")
 	var ignorePaths, ignoreNames listFlag
 	fs.Var(&ignorePaths, "ignore-path", "directory tree to ignore, besides stash's generated, cache and blobs paths (repeatable)")
@@ -74,17 +84,42 @@ func run() error {
 		return err
 	}
 
-	fmt.Println(version.String())
 	if *showVersion {
+		fmt.Println(version.String())
 		return nil
 	}
+	log, err := newLogger(os.Stderr, *logLevel, *logFormat)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(log)
 	if configInterval <= 0 {
 		return fmt.Errorf("config-interval must be positive, got %s", configInterval)
 	}
 
-	log := slog.Default()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// The HTTP server starts first so probes get an answer (503) while
+	// stash is still unreachable; the engine's status joins once it exists.
+	rec := status.NewRecorder(nil)
+	var engine atomic.Pointer[watcher.Engine]
+	srv := &status.Server{
+		Recorder: rec,
+		Version:  version.String(),
+		DryRun:   dryRun,
+		Engine: func() watcher.Status {
+			if e := engine.Load(); e != nil {
+				return e.Status()
+			}
+			return watcher.Status{}
+		},
+	}
+	_, httpDone, err := srv.ListenAndServe(ctx, *httpAddr, log)
+	if err != nil {
+		return fmt.Errorf("http: %w", err)
+	}
+	log.Info("starting", "version", version.String(), "stash", *stashURL, "identify", identify, "dryRun", dryRun)
 
 	client := stash.NewClient(*stashURL, os.Getenv(envAPIKey), nil)
 	poller := &pipeline.ConfigPoller{
@@ -93,11 +128,12 @@ func run() error {
 		ExtraIgnore: ignorePaths,
 		IgnoreNames: slices.Concat(watcher.DefaultIgnoreNames, ignoreNames),
 		Logger:      log,
+		Status:      rec,
 	}
 	roots, filter, err := poller.Load(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil
+			return <-httpDone
 		}
 		return err
 	}
@@ -105,14 +141,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	engine.Store(eng)
 	sched := pipeline.NewScheduler(pipeline.SchedulerOptions{
 		API:      client,
 		Config:   poller.Current,
 		Identify: identify,
 		DryRun:   dryRun,
 		Logger:   log,
+		Status:   rec,
 	})
-	log.Info("starting", "stash", *stashURL, "identify", identify, "dryRun", dryRun)
 
 	go poller.Run(ctx, eng)
 	schedDone := make(chan struct{})
@@ -123,7 +160,24 @@ func run() error {
 	err = eng.Run(ctx)
 	stop()
 	<-schedDone
-	return err
+	return errors.Join(err, <-httpDone)
+}
+
+// newLogger returns a slog logger writing to w at level in format (text or
+// json).
+func newLogger(w io.Writer, level, format string) (*slog.Logger, error) {
+	var lv slog.Level
+	if err := lv.UnmarshalText([]byte(level)); err != nil {
+		return nil, fmt.Errorf("log level: %w", err)
+	}
+	opts := &slog.HandlerOptions{Level: lv}
+	switch strings.ToLower(format) {
+	case "text":
+		return slog.New(slog.NewTextHandler(w, opts)), nil
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, opts)), nil
+	}
+	return nil, fmt.Errorf("log format %q: want text or json", format)
 }
 
 func envOr(name, def string) string {

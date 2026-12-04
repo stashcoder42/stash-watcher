@@ -16,8 +16,8 @@ Ready directories become one `metadataScan` at a time with stash's saved scan
 defaults; directories that settle while a job runs are merged into the next
 scan. After a scan job finishes, `metadataIdentify` runs on the same paths
 with the saved identify defaults, when they name a source. Removals are
-reported but not acted on yet; `/healthz` and `/status` arrive in later
-tickets.
+reported but not acted on yet. `/healthz` and `/status` report on the
+watcher over HTTP.
 
 ## Configuration
 
@@ -28,14 +28,44 @@ tickets.
 | `WATCH_IDENTIFY` | `-identify` | `true` | identify after each scan |
 | `WATCH_DRY_RUN` | `-dry-run` | `false` | log scan/identify calls instead of making them |
 | `WATCH_CONFIG_INTERVAL` | `-config-interval` | `60s` | how often stash's configuration is re-read |
-| `WATCH_QUIET` / `WATCH_SETTLE` / `WATCH_MAX_WAIT` | `-quiet` / `-settle` / `-max-wait` | `30s` / `15s` / `30m` | settle timings |
+| `WATCH_QUIET` | `-quiet` | `30s` | a directory is ready after this long with no events... |
+| `WATCH_SETTLE` | `-settle` | `15s` | ...and once its changed files have kept the same size and mtime this long |
+| `WATCH_MAX_WAIT` | `-max-wait` | `30m` | a directory still changing after this long is scanned anyway |
+| `WATCH_HTTP_ADDR` | `-http-addr` | `:9998` | listen address for `/healthz` and `/status` (stash uses 9999) |
+| `WATCH_LOG_LEVEL` | `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
+| `WATCH_LOG_FORMAT` | `-log-format` | `text` | `text` (logfmt) or `json`; logs go to stderr via slog |
 | | `-ignore-path`, `-ignore-name` | | extra ignores (repeatable) |
+| | `-version` | | print the version and exit |
+
+A flag overrides its env var.
 
 Library paths, stash's generated/cache/blobs paths (ignored) and the exclude
 patterns come from stash's configuration. Stash skips a whole directory only
 when it matches the video, audio and image excludes at once; the audio list is
 not in the GraphQL API, so a directory is left unwatched only in libraries
 that exclude audio, for patterns in both the video and image lists.
+
+## HTTP endpoints
+
+`GET /healthz` answers `200 ok` once the watches are added and stash answered
+the last configuration read (every `WATCH_CONFIG_INTERVAL`), and `503` with
+the reason otherwise. It goes `503` while stash is down, so use it as a
+readiness or startup probe; as a liveness probe it restarts the sidecar
+whenever stash restarts.
+
+`GET /status` returns JSON:
+
+| Field | |
+|---|---|
+| `version`, `dryRun`, `healthy` | build, `WATCH_DRY_RUN`, and the `/healthz` verdict |
+| `watchedDirs` | directories with a watch |
+| `pendingBatches` | directories waiting: still settling, or ready and queued for the next scan |
+| `queuedPaths` | the ready directories queued for the next scan |
+| `inFlight` | the job of ours stash is running (`kind`, `id`, `paths`, `started`), or null |
+| `lastScan`, `lastIdentify`, `lastPurge` | how the last job of each kind ended (`at`, `job`, `paths`, `status`), or null; `status` is stash's job status, `GONE` (left stash's job list unseen) or `DRY_RUN`; `lastPurge` stays null until the daily purge is in |
+| `lastError` | the latest error (`at`, `source`, `message`) from stash, a job or the watches, or null |
+| `stash` | `reachable`, `lastContact`, `lastError` of the configuration reads |
+| `watch` | the engine: roots, watched and pending counts, event count, watch-limit flag, its last error |
 
 ## Design
 

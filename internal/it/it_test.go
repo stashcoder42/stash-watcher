@@ -7,6 +7,7 @@ package it
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/stashcoder42/stash-watcher/internal/pipeline"
 	"github.com/stashcoder42/stash-watcher/internal/stash"
+	"github.com/stashcoder42/stash-watcher/internal/status"
 	"github.com/stashcoder42/stash-watcher/internal/watcher"
 )
 
@@ -145,13 +147,15 @@ func (l *logBuffer) String() string {
 	return l.buf.String()
 }
 
-// startPipeline wires config poller, engine and scheduler as main does,
-// with short timings, and returns a stop function.
-func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dryRun bool, logs io.Writer) func() {
+// startPipeline wires config poller, engine, scheduler and the status
+// server as main does, with short timings, and returns the status server's
+// base URL and a stop function.
+func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dryRun bool, logs io.Writer) (string, func()) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.MultiWriter(logs, testWriter{t}), &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx, cancel := context.WithCancel(context.Background())
-	poller := &pipeline.ConfigPoller{Source: src, Interval: time.Second, IgnoreNames: watcher.DefaultIgnoreNames, Logger: log}
+	rec := status.NewRecorder(nil)
+	poller := &pipeline.ConfigPoller{Source: src, Interval: time.Second, IgnoreNames: watcher.DefaultIgnoreNames, Logger: log, Status: rec}
 	roots, filter, err := poller.Load(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -167,8 +171,13 @@ func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dr
 	}
 	sched := pipeline.NewScheduler(pipeline.SchedulerOptions{
 		API: api, Config: poller.Current, Identify: true, DryRun: dryRun,
-		JobPoll: 200 * time.Millisecond, Logger: log,
+		JobPoll: 200 * time.Millisecond, Logger: log, Status: rec,
 	})
+	srv := &status.Server{Recorder: rec, Engine: eng.Status, DryRun: dryRun}
+	addr, httpDone, err := srv.ListenAndServe(ctx, "127.0.0.1:0", log)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() { defer wg.Done(); poller.Run(ctx, eng) }()
@@ -179,8 +188,40 @@ func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dr
 			t.Error(err)
 		}
 	}()
+	base := "http://" + addr.String()
 	waitFor(t, 5*time.Second, func() bool { return eng.Status().WatchedDirs >= 1 })
-	return func() { cancel(); wg.Wait() }
+	return base, func() {
+		cancel()
+		wg.Wait()
+		if err := <-httpDone; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// getStatus fetches /healthz's code and the /status report.
+func getStatus(t *testing.T, base string) (int, status.Report) {
+	t.Helper()
+	get := func(path string) *http.Response {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	hz := get("/healthz")
+	_ = hz.Body.Close()
+	resp := get("/status")
+	defer func() { _ = resp.Body.Close() }()
+	var r status.Report
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		t.Fatal(err)
+	}
+	return hz.StatusCode, r
 }
 
 type testWriter struct{ t *testing.T }
@@ -295,13 +336,18 @@ func TestPipeline(t *testing.T) {
 		counter := &mutationCounter{}
 		client := stash.NewClient(url, "", &http.Client{Transport: counter, Timeout: time.Minute})
 		var logs logBuffer
-		stop := startPipeline(t, client, client, true, &logs)
+		base, stop := startPipeline(t, client, client, true, &logs)
 		dir, file := dropFile(t, library, "dry")
 		waitFor(t, 30*time.Second, func() bool {
 			s := logs.String()
 			return strings.Contains(s, "would call metadataIdentify") && strings.Contains(s, dir)
 		})
+		code, rep := getStatus(t, base)
 		stop()
+		if code != http.StatusOK || !rep.Healthy || !rep.DryRun || rep.LastScan == nil || rep.LastScan.Status != status.DryRun ||
+			!reflect.DeepEqual(rep.LastScan.Paths, []string{dir}) {
+			t.Errorf("dry-run status: healthz %d, report %+v", code, rep)
+		}
 		if n := counter.count(); n != 0 {
 			t.Fatalf("dry run sent %d mutations: %v", n, counter.mutations)
 		}
@@ -321,14 +367,24 @@ func TestPipeline(t *testing.T) {
 		client := stash.NewClient(url, "", nil)
 		api := &recordingAPI{Client: client, probe: probe}
 		var logs logBuffer
-		stop := startPipeline(t, api, client, false, &logs)
+		base, stop := startPipeline(t, api, client, false, &logs)
+		if code, rep := getStatus(t, base); code != http.StatusOK || !rep.Healthy || rep.WatchedDirs < 1 || !rep.Stash.Reachable {
+			t.Errorf("before the drop: healthz %d, report %+v", code, rep)
+		}
 		dir, file := dropFile(t, library, "new")
 		waitFor(t, 60*time.Second, func() bool {
 			return strings.Contains(logs.String(), `msg="job finished" kind=identify`)
 		})
 		// Give the engine time to report anything else it would scan.
 		time.Sleep(3 * time.Second)
+		code, rep := getStatus(t, base)
 		stop()
+		if code != http.StatusOK || rep.InFlight != nil || rep.PendingBatches != 0 ||
+			rep.LastScan == nil || rep.LastScan.Status != stash.JobFinished || !reflect.DeepEqual(rep.LastScan.Paths, []string{dir}) ||
+			rep.LastIdentify == nil || rep.LastIdentify.Status != stash.JobFinished || !reflect.DeepEqual(rep.LastIdentify.Paths, []string{dir}) ||
+			rep.LastError != nil {
+			t.Errorf("after the run: healthz %d, report %+v", code, rep)
+		}
 
 		calls := api.snapshot()
 		if len(calls) != 2 {

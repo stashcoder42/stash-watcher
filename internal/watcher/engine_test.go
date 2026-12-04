@@ -382,7 +382,7 @@ func TestWatchLimitIsReported(t *testing.T) {
 	eng.watchRoots()
 	eng.publish()
 	s := eng.Status()
-	if !s.WatchLimitHit || s.WatchedDirs != 1 {
+	if !s.WatchLimitHit || s.WatchedDirs != 1 || s.LastError == "" || s.LastErrorAt.IsZero() {
 		t.Fatalf("status = %+v", s)
 	}
 }

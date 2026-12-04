@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stashcoder42/stash-watcher/internal/stash"
+	"github.com/stashcoder42/stash-watcher/internal/status"
 	"github.com/stashcoder42/stash-watcher/internal/watcher"
 )
 
@@ -71,9 +72,24 @@ func (f *fakeEngine) Reconfigure(_ context.Context, roots []string, _ *watcher.F
 	return nil
 }
 
-type fakeSource struct{ cfg *stash.Config }
+type fakeSource struct {
+	cfg *stash.Config
+	mu  sync.Mutex
+	err error
+}
+
+func (f *fakeSource) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
 
 func (f *fakeSource) Configuration(context.Context) (*stash.Config, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
 	c := *f.cfg
 	return &c, nil
 }
@@ -358,5 +374,124 @@ func TestSchedulerReturnsWhenBatchesClose(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after the last job")
+	}
+}
+
+func TestConfigPollerRecordsStashContact(t *testing.T) {
+	rec := status.NewRecorder(nil)
+	src := &fakeSource{cfg: &stash.Config{Libraries: []stash.Library{{Path: "/a"}}}, err: errors.New("refused")}
+	p := &ConfigPoller{Source: src, Interval: time.Millisecond, Logger: quiet, Status: rec}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	loaded := make(chan error, 1)
+	go func() { _, _, err := p.Load(ctx); loaded <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for rec.Snapshot().Stash.LastError == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("failed read not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s := rec.Snapshot(); s.Stash.Reachable || s.LastError == nil || s.LastError.Source != "stash" {
+		t.Fatalf("while refused: %+v", s)
+	}
+	src.setErr(nil)
+	if err := <-loaded; err != nil {
+		t.Fatal(err)
+	}
+	if s := rec.Snapshot(); !s.Stash.Reachable || s.Stash.LastContact.IsZero() {
+		t.Fatalf("after load: %+v", s.Stash)
+	}
+	src.setErr(errors.New("gone"))
+	if err := p.Poll(ctx, &fakeEngine{}); err == nil {
+		t.Fatal("Poll hid the error")
+	}
+	if s := rec.Snapshot(); s.Stash.Reachable || s.Stash.LastError != "gone" {
+		t.Fatalf("after failed poll: %+v", s.Stash)
+	}
+}
+
+func TestSchedulerRecordsStatus(t *testing.T) {
+	api := newFakeAPI()
+	rec := status.NewRecorder(nil)
+	batches, stop := startScheduler(t, api, SchedulerOptions{Config: func() *stash.Config { return withIdentify }, Identify: true, Status: rec})
+	defer stop()
+
+	waitSnap := func(what string, ok func(status.Snapshot) bool) status.Snapshot {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			s := rec.Snapshot()
+			if ok(s) {
+				return s
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: snapshot = %+v", what, s)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	batches <- watcher.Batch{Ready: []string{"/lib/a"}}
+	expectStart(t, api, "scan")
+	waitSnap("scan in flight", func(s status.Snapshot) bool {
+		return s.InFlight != nil && s.InFlight.Kind == status.KindScan && s.InFlight.ID == "1" &&
+			slices.Equal(s.InFlight.Paths, []string{"/lib/a"})
+	})
+	batches <- watcher.Batch{Ready: []string{"/lib/b"}}
+	waitSnap("queued while scanning", func(s status.Snapshot) bool { return slices.Equal(s.QueuedPaths, []string{"/lib/b"}) })
+	api.release <- "1"
+	expectStart(t, api, "identify")
+	s := waitSnap("identify in flight", func(s status.Snapshot) bool { return s.InFlight != nil && s.InFlight.Kind == status.KindIdentify })
+	if s.LastScan == nil || s.LastScan.Job != "1" || s.LastScan.Status != stash.JobFinished || !slices.Equal(s.LastScan.Paths, []string{"/lib/a"}) {
+		t.Fatalf("last scan = %+v", s.LastScan)
+	}
+	api.release <- "2"
+	expectStart(t, api, "scan")
+	s = waitSnap("second scan", func(s status.Snapshot) bool { return s.InFlight != nil && s.InFlight.ID == "3" })
+	if s.LastIdentify == nil || s.LastIdentify.Job != "2" || len(s.QueuedPaths) != 0 {
+		t.Fatalf("after identify: %+v", s)
+	}
+	api.mu.Lock()
+	api.jobs["3"] = stash.JobFailed
+	api.mu.Unlock()
+	s = waitSnap("failed scan", func(s status.Snapshot) bool { return s.InFlight == nil })
+	if s.LastScan.Status != stash.JobFailed || s.LastError == nil || s.LastError.Source != status.KindScan {
+		t.Fatalf("after failed scan: %+v", s)
+	}
+}
+
+func TestSchedulerRecordsDryRunAndRefusal(t *testing.T) {
+	rec := status.NewRecorder(nil)
+	api := newFakeAPI()
+	batches, stop := startScheduler(t, api, SchedulerOptions{Config: func() *stash.Config { return withIdentify }, Identify: true, DryRun: true, Status: rec})
+	batches <- watcher.Batch{Ready: []string{"/lib/a"}}
+	close(batches)
+	stop()
+	s := rec.Snapshot()
+	if s.LastScan == nil || s.LastScan.Status != status.DryRun || s.LastIdentify == nil || s.LastIdentify.Status != status.DryRun || s.InFlight != nil {
+		t.Fatalf("dry run: %+v", s)
+	}
+
+	rec = status.NewRecorder(nil)
+	api = newFakeAPI()
+	api.scanErr = errors.New("connection refused")
+	batches, stop = startScheduler(t, api, SchedulerOptions{Status: rec})
+	defer stop()
+	batches <- watcher.Batch{Ready: []string{"/lib/a"}}
+	expectStart(t, api, "scan")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s = rec.Snapshot()
+		if s.LastError != nil && slices.Equal(s.QueuedPaths, []string{"/lib/a"}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("refused scan: %+v", s)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s.LastScan != nil || s.LastError.Message != "connection refused" {
+		t.Fatalf("refused scan: %+v", s)
 	}
 }

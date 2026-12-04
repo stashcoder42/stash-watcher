@@ -31,6 +31,9 @@ func TestRunWithFsnotify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if eng.Status().Watching {
+		t.Fatal("Watching before Run")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- eng.Run(ctx) }()
@@ -39,9 +42,12 @@ func TestRunWithFsnotify(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
+		if eng.Status().Watching {
+			t.Error("Watching after Run returned")
+		}
 	}()
 
-	waitFor(t, func() bool { return eng.Status().WatchedDirs == 1 })
+	waitFor(t, func() bool { s := eng.Status(); return s.Watching && s.WatchedDirs == 1 })
 
 	dir := filepath.Join(root, "new")
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {

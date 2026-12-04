@@ -14,4 +14,6 @@ FROM gcr.io/distroless/static-debian12
 COPY --from=build /out/stash-watcher /usr/local/bin/stash-watcher
 # uid/gid 1000 matches the stash container in the stash-0 pod.
 USER 1000:1000
+# /healthz and /status (WATCH_HTTP_ADDR); stash itself is on 9999.
+EXPOSE 9998
 ENTRYPOINT ["/usr/local/bin/stash-watcher"]

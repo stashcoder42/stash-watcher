@@ -59,13 +59,17 @@ type Options struct {
 
 // Status is a snapshot of the engine for health and status reporting.
 type Status struct {
-	Roots           []string `json:"roots"`
-	WatchedDirs     int      `json:"watchedDirs"`
-	PendingDirs     int      `json:"pendingDirs"`
-	PendingRemovals int      `json:"pendingRemovals"`
-	Events          int64    `json:"events"`
-	WatchLimitHit   bool     `json:"watchLimitHit"`
-	LastError       string   `json:"lastError,omitempty"`
+	// Watching is true once Run has added the watches for the roots, until
+	// Run returns.
+	Watching        bool      `json:"watching"`
+	Roots           []string  `json:"roots"`
+	WatchedDirs     int       `json:"watchedDirs"`
+	PendingDirs     int       `json:"pendingDirs"`
+	PendingRemovals int       `json:"pendingRemovals"`
+	Events          int64     `json:"events"`
+	WatchLimitHit   bool      `json:"watchLimitHit"`
+	LastError       string    `json:"lastError,omitempty"`
+	LastErrorAt     time.Time `json:"lastErrorAt,omitzero"`
 }
 
 // Engine turns filesystem events into Batches. Create it with New and drive
@@ -89,9 +93,11 @@ type Engine struct {
 	out    chan Batch
 	reconf chan reconfig
 
-	events    int64
-	limitHit  bool
-	lastError string
+	events      int64
+	limitHit    bool
+	lastError   string
+	lastErrorAt time.Time
+	watching    bool
 
 	mu     sync.Mutex
 	status Status
@@ -184,7 +190,10 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer close(e.out)
 	defer func() { _ = e.fsw.Close() }()
 
+	defer func() { e.watching = false; e.publish() }()
+
 	e.watchRoots()
+	e.watching = true
 	e.publish()
 	e.log.Info("watching", "roots", e.roots, "dirs", len(e.watched))
 
@@ -214,7 +223,7 @@ func (e *Engine) Run(ctx context.Context) error {
 }
 
 func (e *Engine) noteError(err error) {
-	e.lastError = err.Error()
+	e.setError(err)
 	if errors.Is(err, fsnotify.ErrEventOverflow) {
 		e.log.Warn("event queue overflowed; some changes were missed until the next event in their directory", "err", err)
 		return
@@ -418,7 +427,7 @@ func (e *Engine) addWatch(dir string) bool {
 		return true
 	}
 	if err := e.fsw.Add(dir); err != nil {
-		e.lastError = err.Error()
+		e.setError(err)
 		if IsWatchLimitError(err) {
 			if !e.limitHit {
 				e.log.Error("watch limit reached; later directories are not watched", "dir", dir, "err", err, "hint", WatchLimitHint)
@@ -431,6 +440,10 @@ func (e *Engine) addWatch(dir string) bool {
 	}
 	e.watched[dir] = struct{}{}
 	return true
+}
+
+func (e *Engine) setError(err error) {
+	e.lastError, e.lastErrorAt = err.Error(), e.clock.Now()
 }
 
 // unwatchTree drops the watches on path and every directory under it.
@@ -469,6 +482,7 @@ func (e *Engine) publish() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.status = Status{
+		Watching:        e.watching,
 		Roots:           slices.Clone(e.roots),
 		WatchedDirs:     len(e.watched),
 		PendingDirs:     len(e.groups) + len(e.outbox.Ready),
@@ -476,6 +490,7 @@ func (e *Engine) publish() {
 		Events:          e.events,
 		WatchLimitHit:   e.limitHit,
 		LastError:       e.lastError,
+		LastErrorAt:     e.lastErrorAt,
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stashcoder42/stash-watcher/internal/stash"
+	"github.com/stashcoder42/stash-watcher/internal/status"
 	"github.com/stashcoder42/stash-watcher/internal/watcher"
 )
 
@@ -111,6 +112,9 @@ type ConfigPoller struct {
 	ExtraIgnore []string
 	IgnoreNames []string
 	Logger      *slog.Logger
+	// Status, if set, records whether each configuration read reached
+	// stash, and configuration errors.
+	Status *status.Recorder
 
 	current atomic.Pointer[stash.Config]
 	spec    WatchSpec
@@ -124,10 +128,14 @@ func (p *ConfigPoller) Current() *stash.Config { return p.current.Load() }
 func (p *ConfigPoller) Load(ctx context.Context) ([]string, *watcher.Filter, error) {
 	for {
 		cfg, err := p.Source.Configuration(ctx)
+		if ctx.Err() == nil {
+			p.Status.StashContact(err)
+		}
 		if err == nil {
 			spec := SpecFromConfig(cfg, p.ExtraIgnore)
 			f, ferr := spec.Filter(p.IgnoreNames)
 			if ferr != nil {
+				p.Status.Error("config", ferr)
 				return nil, nil, ferr
 			}
 			p.current.Store(cfg)
@@ -164,6 +172,9 @@ func (p *ConfigPoller) Run(ctx context.Context, eng Reconfigurer) {
 // changed.
 func (p *ConfigPoller) Poll(ctx context.Context, eng Reconfigurer) error {
 	cfg, err := p.Source.Configuration(ctx)
+	if ctx.Err() == nil {
+		p.Status.StashContact(err)
+	}
 	if err != nil {
 		return err
 	}
@@ -174,6 +185,7 @@ func (p *ConfigPoller) Poll(ctx context.Context, eng Reconfigurer) error {
 	}
 	f, err := spec.Filter(p.IgnoreNames)
 	if err != nil {
+		p.Status.Error("config", err)
 		return err
 	}
 	if err := eng.Reconfigure(ctx, spec.Roots, f); err != nil {
