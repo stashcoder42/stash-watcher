@@ -30,8 +30,34 @@ jobs:
         with:
           version: v2.15.0
 
+  # Integration test against a scratch stash from the fork's stashcoder42-main
+  # image, so a GraphQL schema change there fails this repo's CI.
+  it:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Get stash binary
+        run: |
+          docker pull ghcr.io/stashcoder42/stash:latest
+          docker image inspect --format 'stash image {{index .RepoDigests 0}}' ghcr.io/stashcoder42/stash:latest
+          id=$(docker create ghcr.io/stashcoder42/stash:latest)
+          mkdir -p bin
+          docker cp "$id:/usr/bin/stash" bin/stash
+          docker rm "$id"
+          bin/stash --version
+      - name: Integration test
+        run: STASH_BIN=bin/stash make it
+      - name: Stash log
+        if: failure()
+        run: cat .it/stash.log || true
+
   image:
-    needs: check
+    needs: [check, it]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

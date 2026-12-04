@@ -93,4 +93,6 @@ repo's `notes/file-watcher-upstream.md`.
     make docker          # local image, runs as uid 1000
 
 CI (`.github/workflows/ci.yml`) runs vet, `go test -race` and golangci-lint,
-then on `main` pushes `ghcr.io/stashcoder42/stash-watcher:sha-<7>` and `:latest`.
+and `make it` against the stash binary from `ghcr.io/stashcoder42/stash:latest`
+(the fork's stashcoder42-main), so a schema change there fails CI. When both
+pass, on `main` it pushes `ghcr.io/stashcoder42/stash-watcher:sha-<7>` and `:latest`.

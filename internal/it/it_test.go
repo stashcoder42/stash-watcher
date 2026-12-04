@@ -178,9 +178,14 @@ func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dr
 	ctx, cancel := context.WithCancel(context.Background())
 	rec := status.NewRecorder(nil)
 	poller := &pipeline.ConfigPoller{Source: src, Interval: time.Second, IgnoreNames: watcher.DefaultIgnoreNames, Logger: log, Status: rec}
-	roots, filter, err := poller.Load(ctx)
+	// Load retries forever, as main wants; bound it here so a schema break
+	// (a field stash no longer has) fails the test instead of hanging it.
+	loadCtx, loadCancel := context.WithTimeout(ctx, 20*time.Second)
+	roots, filter, err := poller.Load(loadCtx)
+	loadCancel()
 	if err != nil {
-		t.Fatal(err)
+		cancel()
+		t.Fatalf("load stash configuration: %v", err)
 	}
 	eng, err := watcher.New(watcher.Options{
 		Roots:   roots,

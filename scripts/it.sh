@@ -5,9 +5,10 @@
 #
 # The scratch instance lives in .it/ (removed on each run), listens on
 # STASH_IT_PORT (default 9988, never the dev server's 9999), has no
-# credentials, and has the in-core watcher disabled. It runs under a pty
-# (script) so stash on macOS does not start a tray icon, and is stopped by
-# its own PID.
+# credentials, and has the in-core watcher disabled. On macOS it runs under a
+# pty (BSD script) so stash does not start a tray icon; Linux builds have no
+# tray (stash internal/desktop/systray_nixes.go), so there it runs directly.
+# It is stopped by its own PID. Runs on macOS and Linux (CI).
 set -euo pipefail
 
 : "${STASH_BIN:?set STASH_BIN to a stash binary built from stashcoder42-main}"
@@ -16,7 +17,10 @@ PORT="${STASH_IT_PORT:-9988}"
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 WORK="$REPO/.it"
 
-if nc -z localhost "$PORT" 2>/dev/null; then
+# port_open reports whether something listens on PORT (bash /dev/tcp, no nc).
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+
+if port_open; then
 	echo "port $PORT is already in use; set STASH_IT_PORT" >&2
 	exit 1
 fi
@@ -64,13 +68,20 @@ stop_stash() {
 			sleep 0.2
 		done
 	fi
-	if nc -z localhost "$PORT" 2>/dev/null; then
+	# port_open reports whether something listens on PORT (bash /dev/tcp, no nc).
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+
+if port_open; then
 		echo "stash on port $PORT did not stop" >&2
 	fi
 }
 trap stop_stash EXIT
 
-(cd "$WORK/data" && script -q /dev/null "$STASH_BIN" --config "$CFG" --nobrowser >"$WORK/stash.log" 2>&1 </dev/null) &
+if [ "$(uname -s)" = Darwin ]; then
+	(cd "$WORK/data" && script -q /dev/null "$STASH_BIN" --config "$CFG" --nobrowser >"$WORK/stash.log" 2>&1 </dev/null) &
+else
+	(cd "$WORK/data" && exec "$STASH_BIN" --config "$CFG" --nobrowser >"$WORK/stash.log" 2>&1 </dev/null) &
+fi
 
 for _ in $(seq 150); do
 	curl -sf "http://127.0.0.1:$PORT/graphql" -H 'Content-Type: application/json' \
@@ -86,4 +97,4 @@ fi
 
 cd "$REPO"
 STASH_IT_URL="http://127.0.0.1:$PORT" STASH_IT_LIBRARY="$WORK/library" STASH_IT_MEDIA="$WORK/media/sample.mp4" STASH_IT_MEDIA_DIR="$WORK/media" \
-	go test -race -tags integration -count=1 -v ./internal/it/
+	go test -race -tags integration -count=1 -timeout 5m -v ./internal/it/
