@@ -18,6 +18,14 @@ type Filter struct {
 	excludes    []*regexp.Regexp
 	ignorePaths []string
 	ignoreNames []string
+	// libraries hold directory excludes that apply under one root; the most
+	// specific root containing a directory decides, as stash picks a library.
+	libraries []libraryExcludes
+}
+
+type libraryExcludes struct {
+	root     string
+	excludes []*regexp.Regexp
 }
 
 // NewFilter builds a Filter.
@@ -31,19 +39,11 @@ type Filter struct {
 // when any of its components matches one.
 func NewFilter(excludes, ignorePaths, ignoreNames []string) (*Filter, error) {
 	f := &Filter{}
-	for _, p := range excludes {
-		if strings.TrimSpace(p) == "" {
-			continue
-		}
-		if !strings.HasPrefix(p, "(?i)") {
-			p = "(?i)" + p
-		}
-		re, err := regexp.Compile(p)
-		if err != nil {
-			return nil, fmt.Errorf("exclude pattern %q: %w", p, err)
-		}
-		f.excludes = append(f.excludes, re)
+	res, err := compileExcludes(excludes)
+	if err != nil {
+		return nil, err
 	}
+	f.excludes = res
 	for _, p := range ignorePaths {
 		if p == "" {
 			continue
@@ -57,6 +57,38 @@ func NewFilter(excludes, ignorePaths, ignoreNames []string) (*Filter, error) {
 		f.ignoreNames = append(f.ignoreNames, g)
 	}
 	return f, nil
+}
+
+// ExcludeDirsUnder registers a library root whose directories are skipped
+// when they match one of patterns (same syntax as NewFilter's excludes).
+// Only directories are tested: a directory under several registered roots
+// uses the patterns of the longest root, and a root registered with no
+// patterns skips nothing. Call it before handing the Filter to an Engine.
+func (f *Filter) ExcludeDirsUnder(root string, patterns []string) error {
+	res, err := compileExcludes(patterns)
+	if err != nil {
+		return err
+	}
+	f.libraries = append(f.libraries, libraryExcludes{root: filepath.Clean(root), excludes: res})
+	return nil
+}
+
+func compileExcludes(patterns []string) ([]*regexp.Regexp, error) {
+	var out []*regexp.Regexp
+	for _, p := range patterns {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if !strings.HasPrefix(p, "(?i)") {
+			p = "(?i)" + p
+		}
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return nil, fmt.Errorf("exclude pattern %q: %w", p, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
 }
 
 // Skip reports whether path should be ignored. isDir selects the
@@ -92,6 +124,22 @@ func (f *Filter) Skip(path string, isDir bool) bool {
 			return true
 		}
 	}
+	if isDir {
+		var lib *libraryExcludes
+		for i := range f.libraries {
+			l := &f.libraries[i]
+			if within(path, l.root) && (lib == nil || len(l.root) > len(lib.root)) {
+				lib = l
+			}
+		}
+		if lib != nil {
+			for _, re := range lib.excludes {
+				if re.MatchString(test) {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -105,6 +153,10 @@ func within(path, dir string) bool {
 	}
 	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
+
+// Collapse returns paths sorted, without any path that lies under another
+// path in the set.
+func Collapse(paths []string) []string { return collapse(paths) }
 
 // collapse sorts paths and drops any path that lies under another one in the
 // set, so a directory absorbs its descendants.

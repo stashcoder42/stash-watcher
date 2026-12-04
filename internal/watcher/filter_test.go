@@ -82,3 +82,33 @@ func TestTimingFlags(t *testing.T) {
 		t.Error("zero settle accepted")
 	}
 }
+
+func TestFilterExcludeDirsUnder(t *testing.T) {
+	f, err := NewFilter(nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ExcludeDirsUnder("/lib", []string{`/extras/`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ExcludeDirsUnder("/lib/keep", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.ExcludeDirsUnder("/bad", []string{`(`}); err == nil {
+		t.Error("bad pattern accepted")
+	}
+	for _, tc := range []struct {
+		path  string
+		isDir bool
+		want  bool
+	}{
+		{"/lib/a/Extras", true, true},
+		{"/lib/a/extras/x.mkv", false, false}, // files are not tested
+		{"/lib/keep/extras", true, false},     // the more specific library has no excludes
+		{"/other/extras", true, false},        // outside every library
+	} {
+		if got := f.Skip(tc.path, tc.isDir); got != tc.want {
+			t.Errorf("Skip(%q, %v) = %v, want %v", tc.path, tc.isDir, got, tc.want)
+		}
+	}
+}
