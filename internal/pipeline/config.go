@@ -104,11 +104,24 @@ type Reconfigurer interface {
 	Reconfigure(ctx context.Context, roots []string, filter *watcher.Filter) error
 }
 
+// DefaultConfigInterval is how often the configuration is re-read unless
+// WATCH_CONFIG_INTERVAL or -config-interval says otherwise.
+const DefaultConfigInterval = 10 * time.Minute
+
+// DefaultConfigRetry is how soon a failed configuration read is retried
+// when Retry is unset (capped at Interval).
+const DefaultConfigRetry = 10 * time.Second
+
 // ConfigPoller keeps the latest stash configuration and reconfigures the
 // engine when the watch spec derived from it changes.
 type ConfigPoller struct {
-	Source      ConfigSource
-	Interval    time.Duration
+	Source ConfigSource
+	// Interval is the wait between configuration reads while stash answers.
+	Interval time.Duration
+	// Retry is the wait after a failed read, so start-up and /healthz
+	// recover soon after stash comes back instead of a whole Interval
+	// later. Zero means DefaultConfigRetry; it never exceeds Interval.
+	Retry       time.Duration
 	ExtraIgnore []string
 	IgnoreNames []string
 	Logger      *slog.Logger
@@ -123,7 +136,16 @@ type ConfigPoller struct {
 // Current returns the last configuration read, or nil before the first.
 func (p *ConfigPoller) Current() *stash.Config { return p.current.Load() }
 
-// Load reads the configuration, retrying every Interval until it succeeds
+// retry returns the wait after a failed read.
+func (p *ConfigPoller) retry() time.Duration {
+	r := p.Retry
+	if r <= 0 {
+		r = DefaultConfigRetry
+	}
+	return min(r, p.Interval)
+}
+
+// Load reads the configuration, retrying every Retry until it succeeds
 // or ctx ends, and returns the initial roots and filter.
 func (p *ConfigPoller) Load(ctx context.Context) ([]string, *watcher.Filter, error) {
 	for {
@@ -142,19 +164,19 @@ func (p *ConfigPoller) Load(ctx context.Context) ([]string, *watcher.Filter, err
 			p.spec = spec
 			return spec.Roots, f, nil
 		}
-		p.Logger.Warn("cannot read stash configuration; retrying", "err", err, "in", p.Interval)
+		p.Logger.Warn("cannot read stash configuration; retrying", "err", err, "in", p.retry())
 		select {
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
-		case <-time.After(p.Interval):
+		case <-time.After(p.retry()):
 		}
 	}
 }
 
-// Run re-reads the configuration every Interval until ctx ends. Call Load
-// first.
+// Run re-reads the configuration every Interval until ctx ends, or every
+// Retry after a failed read. Call Load first.
 func (p *ConfigPoller) Run(ctx context.Context, eng Reconfigurer) {
-	t := time.NewTicker(p.Interval)
+	t := time.NewTimer(p.Interval)
 	defer t.Stop()
 	for {
 		select {
@@ -162,9 +184,12 @@ func (p *ConfigPoller) Run(ctx context.Context, eng Reconfigurer) {
 			return
 		case <-t.C:
 		}
+		wait := p.Interval
 		if err := p.Poll(ctx, eng); err != nil && ctx.Err() == nil {
-			p.Logger.Warn("cannot refresh stash configuration", "err", err)
+			wait = p.retry()
+			p.Logger.Warn("cannot refresh stash configuration", "err", err, "retryIn", wait)
 		}
+		t.Reset(wait)
 	}
 }
 

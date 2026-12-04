@@ -27,7 +27,7 @@ watcher over HTTP.
 | `STASH_API_KEY` | | | sent as the `ApiKey` header |
 | `WATCH_IDENTIFY` | `-identify` | `true` | identify after each scan |
 | `WATCH_DRY_RUN` | `-dry-run` | `false` | log scan/identify calls instead of making them |
-| `WATCH_CONFIG_INTERVAL` | `-config-interval` | `60s` | how often stash's configuration is re-read |
+| `WATCH_CONFIG_INTERVAL` | `-config-interval` | `10m` | how often stash's configuration is re-read (a failed read is retried after 10s) |
 | `WATCH_QUIET` | `-quiet` | `30s` | a directory is ready after this long with no events... |
 | `WATCH_SETTLE` | `-settle` | `15s` | ...and once its changed files have kept the same size and mtime this long |
 | `WATCH_MAX_WAIT` | `-max-wait` | `30m` | a directory still changing after this long is scanned anyway |
@@ -48,10 +48,13 @@ that exclude audio, for patterns in both the video and image lists.
 ## HTTP endpoints
 
 `GET /healthz` answers `200 ok` once the watches are added and stash answered
-the last configuration read (every `WATCH_CONFIG_INTERVAL`), and `503` with
-the reason otherwise. It goes `503` while stash is down, so use it as a
-readiness or startup probe; as a liveness probe it restarts the sidecar
-whenever stash restarts.
+the last configuration read, and `503` with the reason otherwise. It has no
+age window: a read older than any probe period does not make it fail.
+Reads happen every `WATCH_CONFIG_INTERVAL`, and every 10s after a failed
+one, so it goes `503` up to one interval after stash goes down and back to
+`200` within about 10s of stash answering again. Use it as a readiness or
+startup probe; as a liveness probe it restarts the sidecar whenever stash
+restarts.
 
 `GET /status` returns JSON:
 

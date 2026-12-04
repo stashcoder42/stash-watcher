@@ -63,16 +63,13 @@ func run() error {
 	}
 	fs.BoolVar(&identify, "identify", identify, "run identify with stash's saved defaults after each scan (env "+envIdentify+")")
 	fs.BoolVar(&dryRun, "dry-run", dryRun, "log scan and identify calls instead of making them (env "+envDryRun+")")
-	configInterval := 60 * time.Second
-	if v := os.Getenv(envConfigInterval); v != "" {
-		if configInterval, err = time.ParseDuration(v); err != nil {
-			return fmt.Errorf("%s: %w", envConfigInterval, err)
-		}
+	configInterval, err := registerConfigInterval(fs, os.Getenv)
+	if err != nil {
+		return err
 	}
 	httpAddr := fs.String("http-addr", envOr(envHTTPAddr, ":9998"), "listen address for /healthz and /status (env "+envHTTPAddr+")")
 	logLevel := fs.String("log-level", envOr(envLogLevel, "info"), "log level: debug, info, warn or error (env "+envLogLevel+")")
 	logFormat := fs.String("log-format", envOr(envLogFormat, "text"), "log format: text (logfmt) or json (env "+envLogFormat+")")
-	fs.DurationVar(&configInterval, "config-interval", configInterval, "how often stash's configuration is re-read (env "+envConfigInterval+")")
 	var ignorePaths, ignoreNames listFlag
 	fs.Var(&ignorePaths, "ignore-path", "directory tree to ignore, besides stash's generated, cache and blobs paths (repeatable)")
 	fs.Var(&ignoreNames, "ignore-name", "base-name glob to ignore, added to "+strings.Join(watcher.DefaultIgnoreNames, " ")+" (repeatable)")
@@ -93,8 +90,8 @@ func run() error {
 		return err
 	}
 	slog.SetDefault(log)
-	if configInterval <= 0 {
-		return fmt.Errorf("config-interval must be positive, got %s", configInterval)
+	if *configInterval <= 0 {
+		return fmt.Errorf("config-interval must be positive, got %s", *configInterval)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -124,7 +121,7 @@ func run() error {
 	client := stash.NewClient(*stashURL, os.Getenv(envAPIKey), nil)
 	poller := &pipeline.ConfigPoller{
 		Source:      client,
-		Interval:    configInterval,
+		Interval:    *configInterval,
 		ExtraIgnore: ignorePaths,
 		IgnoreNames: slices.Concat(watcher.DefaultIgnoreNames, ignoreNames),
 		Logger:      log,
@@ -161,6 +158,22 @@ func run() error {
 	stop()
 	<-schedDone
 	return errors.Join(err, <-httpDone)
+}
+
+// registerConfigInterval adds -config-interval to fs. Its default is
+// pipeline.DefaultConfigInterval, overridden by WATCH_CONFIG_INTERVAL (a Go
+// duration) when set; an explicit flag wins over both. getenv is os.Getenv
+// in production.
+func registerConfigInterval(fs *flag.FlagSet, getenv func(string) string) (*time.Duration, error) {
+	d := pipeline.DefaultConfigInterval
+	if v := getenv(envConfigInterval); v != "" {
+		var err error
+		if d, err = time.ParseDuration(v); err != nil {
+			return nil, fmt.Errorf("%s: %w", envConfigInterval, err)
+		}
+	}
+	fs.DurationVar(&d, "config-interval", d, "how often stash's configuration is re-read (env "+envConfigInterval+")")
+	return &d, nil
 }
 
 // newLogger returns a slog logger writing to w at level in format (text or

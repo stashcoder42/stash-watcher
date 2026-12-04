@@ -495,3 +495,46 @@ func TestSchedulerRecordsDryRunAndRefusal(t *testing.T) {
 		t.Fatalf("refused scan: %+v", s)
 	}
 }
+
+func TestConfigPollerRetriesSoonAfterFailure(t *testing.T) {
+	if got := (&ConfigPoller{Interval: DefaultConfigInterval}).retry(); got != DefaultConfigRetry {
+		t.Errorf("default retry = %s, want %s", got, DefaultConfigRetry)
+	}
+	if got := (&ConfigPoller{Interval: time.Second, Retry: time.Minute}).retry(); got != time.Second {
+		t.Errorf("retry not capped at interval: %s", got)
+	}
+
+	// Start-up waits Retry, not Interval, between failed reads.
+	rec := status.NewRecorder(nil)
+	src := &fakeSource{cfg: &stash.Config{Libraries: []stash.Library{{Path: "/a"}}}, err: errors.New("refused")}
+	p := &ConfigPoller{Source: src, Interval: time.Hour, Retry: time.Millisecond, Logger: quiet, Status: rec}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { time.Sleep(20 * time.Millisecond); src.setErr(nil) }()
+	loadCtx, loadCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer loadCancel()
+	if _, _, err := p.Load(loadCtx); err != nil {
+		t.Fatalf("Load did not retry soon: %v", err)
+	}
+
+	// After a failed periodic read, Run retries every Retry, so /healthz
+	// recovers well before the next Interval.
+	p.Interval = time.Second
+	src.setErr(errors.New("gone"))
+	go p.Run(ctx, &fakeEngine{})
+	deadline := time.Now().Add(5 * time.Second)
+	for rec.Snapshot().Stash.Reachable {
+		if time.Now().After(deadline) {
+			t.Fatal("failed poll not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	src.setErr(nil)
+	cleared := time.Now()
+	for !rec.Snapshot().Stash.Reachable {
+		if time.Since(cleared) > 500*time.Millisecond {
+			t.Fatal("Run waited a full interval after a failed read")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
