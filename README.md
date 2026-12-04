@@ -9,8 +9,13 @@ It replaces the in-core watcher on the fork branch `stashcoder42/file-watcher`,
 which over-scans. Upstream declined an in-core watcher (stashapp/stash#6299),
 and stash plugins cannot run as services (stashapp/stash#5118).
 
-Status: skeleton. The watcher, write-settle batching, scan scheduling and
-`/healthz` + `/status` arrive in later tickets.
+Status: the watch engine (`internal/watcher`) is in: it watches directory
+trees and reports a directory once its changed files have settled (30s with no
+events, 15s with unchanged size and mtime, 30 min cap), and reports removals
+separately. Timings come from `-quiet`/`-settle`/`-max-wait` or `WATCH_QUIET`,
+`WATCH_SETTLE`, `WATCH_MAX_WAIT` (Go durations). With `-root` it logs what it
+would scan. Reading stash's config, calling stash, and `/healthz` + `/status`
+arrive in later tickets.
 
 ## Design
 
