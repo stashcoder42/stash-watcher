@@ -327,7 +327,8 @@ func TestRemovalsAreSeparateAndCancelPending(t *testing.T) {
 	if len(b.Ready) != 0 {
 		t.Errorf("ready = %v, want none (pending work was removed)", b.Ready)
 	}
-	want := []string{dl, keep, old}
+	// The deleted files are reported as the directory that held them.
+	want := []string{dl, h.path("keep")}
 	slices.Sort(want)
 	if !slices.Equal(b.Removed, want) {
 		t.Errorf("removed = %v, want %v", b.Removed, want)
@@ -344,6 +345,34 @@ func TestRemovalsCollapseUnderRemovedDir(t *testing.T) {
 	h.at(30 * time.Second)
 	if b := h.batch(); !slices.Equal(b.Removed, []string{gone}) {
 		t.Fatalf("removed = %v", b.Removed)
+	}
+}
+
+func TestRemovedFileThenItsDirectory(t *testing.T) {
+	h := newHarness(t, nil)
+	sub := h.mkdir("a/sub")
+	h.eng.walk(h.root, nil)
+	h.event(fsnotify.Remove, sub)
+	// A deleted file is recorded as its directory a, which must still be
+	// unwatched when a itself is deleted.
+	h.event(fsnotify.Remove, h.path("a/x.mkv"))
+	h.event(fsnotify.Remove, h.path("a"))
+	h.at(30 * time.Second)
+	if b := h.batch(); !slices.Equal(b.Removed, []string{h.path("a")}) || len(h.eng.watched) != 1 {
+		t.Fatalf("removed = %v, watched = %v", b.Removed, h.eng.watched)
+	}
+}
+
+func TestRemovedDirNotSeenTwice(t *testing.T) {
+	h := newHarness(t, nil)
+	h.mkdir("a")
+	sub := h.mkdir("a/sub")
+	h.eng.walk(h.root, nil)
+	h.event(fsnotify.Remove, sub)
+	h.event(fsnotify.Remove, sub)
+	h.at(30 * time.Second)
+	if b := h.batch(); !slices.Equal(b.Removed, []string{sub}) {
+		t.Fatalf("removed = %v, want only the directory itself", b.Removed)
 	}
 }
 

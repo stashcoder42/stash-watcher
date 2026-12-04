@@ -15,9 +15,16 @@ settled (30s with no events, 15s with unchanged size and mtime, 30 min cap).
 Ready directories become one `metadataScan` at a time with stash's saved scan
 defaults; directories that settle while a job runs are merged into the next
 scan. After a scan job finishes, `metadataIdentify` runs on the same paths
-with the saved identify defaults, when they name a source. Removals are
-reported but not acted on yet. `/healthz` and `/status` report on the
-watcher over HTTP.
+with the saved identify defaults, when they name a source. When files or
+directories are deleted or moved away, `verifyPaths` (with `purgeMissing:
+false`) checks the directories that lost them, so stash marks the files
+missing and keeps their scenes; a moved file is re-linked by the scan of its
+new directory. Stash finds files to verify by their folder, so a deleted file
+is checked through its directory and that directory's subtree. When the
+watcher starts and then once a day, `purgeMissing` deletes what has been
+missing for longer than `WATCH_PURGE_DAYS`. Verifies go before scans, and the
+purge goes last; only one job of ours runs at a time. `/healthz` and
+`/status` report on the watcher over HTTP.
 
 ## Configuration
 
@@ -26,7 +33,8 @@ watcher over HTTP.
 | `STASH_URL` | `-stash-url` | `http://localhost:9999` | stash base URL |
 | `STASH_API_KEY` | | | sent as the `ApiKey` header |
 | `WATCH_IDENTIFY` | `-identify` | `true` | identify after each scan |
-| `WATCH_DRY_RUN` | `-dry-run` | `false` | log scan/identify calls instead of making them |
+| `WATCH_DRY_RUN` | `-dry-run` | `false` | log scan, identify, verify and purge calls instead of making them |
+| `WATCH_PURGE_DAYS` | `-purge-days` | `14` | at start and once a day, purge files missing for longer than this many days; `0` turns the purge off |
 | `WATCH_CONFIG_INTERVAL` | `-config-interval` | `10m` | how often stash's configuration is re-read (a failed read is retried after 10s) |
 | `WATCH_QUIET` | `-quiet` | `30s` | a directory is ready after this long with no events... |
 | `WATCH_SETTLE` | `-settle` | `15s` | ...and once its changed files have kept the same size and mtime this long |
@@ -64,8 +72,9 @@ restarts.
 | `watchedDirs` | directories with a watch |
 | `pendingBatches` | directories waiting: still settling, or ready and queued for the next scan |
 | `queuedPaths` | the ready directories queued for the next scan |
+| `queuedVerify` | the directories queued to be checked for deleted files |
 | `inFlight` | the job of ours stash is running (`kind`, `id`, `paths`, `started`), or null |
-| `lastScan`, `lastIdentify`, `lastPurge` | how the last job of each kind ended (`at`, `job`, `paths`, `status`), or null; `status` is stash's job status, `GONE` (left stash's job list unseen) or `DRY_RUN`; `lastPurge` stays null until the daily purge is in |
+| `lastScan`, `lastIdentify`, `lastVerify`, `lastPurge` | how the last job of each kind ended (`at`, `job`, `paths`, `status`), or null; `status` is stash's job status, `GONE` (left stash's job list unseen) or `DRY_RUN` |
 | `lastError` | the latest error (`at`, `source`, `message`) from stash, a job or the watches, or null |
 | `stash` | `reachable`, `lastContact`, `lastError` of the configuration reads |
 | `watch` | the engine: roots, watched and pending counts, event count, watch-limit flag, its last error |

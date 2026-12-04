@@ -12,6 +12,7 @@ import (
 const (
 	KindScan     = "scan"
 	KindIdentify = "identify"
+	KindVerify   = "verify"
 	KindPurge    = "purge"
 )
 
@@ -53,10 +54,13 @@ type Stash struct {
 type Snapshot struct {
 	Stash Stash `json:"stash"`
 	// QueuedPaths are ready directories waiting for the next scan.
-	QueuedPaths  []string `json:"queuedPaths"`
+	QueuedPaths []string `json:"queuedPaths"`
+	// QueuedVerify are directories waiting to be checked for deleted files.
+	QueuedVerify []string `json:"queuedVerify"`
 	InFlight     *Job     `json:"inFlight"`
 	LastScan     *Run     `json:"lastScan"`
 	LastIdentify *Run     `json:"lastIdentify"`
+	LastVerify   *Run     `json:"lastVerify"`
 	LastPurge    *Run     `json:"lastPurge"`
 	LastError    *Error   `json:"lastError"`
 }
@@ -69,6 +73,7 @@ type Recorder struct {
 	mu       sync.Mutex
 	stash    Stash
 	queued   []string
+	verify   []string
 	inFlight *Job
 	last     map[string]Run
 	lastErr  *Error
@@ -92,6 +97,19 @@ func (r *Recorder) SetQueued(paths []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.queued = paths
+}
+
+// SetQueuedVerify records the directories waiting to be checked for
+// deleted files.
+func (r *Recorder) SetQueuedVerify(paths []string) {
+	if r == nil {
+		return
+	}
+	paths = slices.Clone(paths)
+	slices.Sort(paths)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.verify = paths
 }
 
 // JobStarted records the job now in flight.
@@ -148,13 +166,16 @@ func (r *Recorder) StashContact(err error) {
 // Snapshot returns a copy of the recorded state.
 func (r *Recorder) Snapshot() Snapshot {
 	if r == nil {
-		return Snapshot{QueuedPaths: []string{}}
+		return Snapshot{QueuedPaths: []string{}, QueuedVerify: []string{}}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := Snapshot{Stash: r.stash, QueuedPaths: slices.Clone(r.queued)}
+	s := Snapshot{Stash: r.stash, QueuedPaths: slices.Clone(r.queued), QueuedVerify: slices.Clone(r.verify)}
 	if s.QueuedPaths == nil {
 		s.QueuedPaths = []string{}
+	}
+	if s.QueuedVerify == nil {
+		s.QueuedVerify = []string{}
 	}
 	if r.inFlight != nil {
 		j := *r.inFlight
@@ -166,7 +187,7 @@ func (r *Recorder) Snapshot() Snapshot {
 		}
 		return nil
 	}
-	s.LastScan, s.LastIdentify, s.LastPurge = run(KindScan), run(KindIdentify), run(KindPurge)
+	s.LastScan, s.LastIdentify, s.LastVerify, s.LastPurge = run(KindScan), run(KindIdentify), run(KindVerify), run(KindPurge)
 	if r.lastErr != nil {
 		e := *r.lastErr
 		s.LastError = &e

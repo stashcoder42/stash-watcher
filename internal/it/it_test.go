@@ -67,6 +67,7 @@ func (m *mutationCounter) count() int {
 type call struct {
 	op        string
 	paths     []string
+	input     map[string]any
 	id        string
 	scanState string
 }
@@ -123,6 +124,27 @@ func (r *recordingAPI) MetadataIdentify(ctx context.Context, input map[string]an
 	return id, err
 }
 
+func (r *recordingAPI) VerifyPaths(ctx context.Context, input map[string]any) (string, error) {
+	c := r.note(ctx, "verify", input)
+	c.input = input
+	id, err := r.Client.VerifyPaths(ctx, input)
+	c.id = id
+	if err == nil {
+		r.add(c)
+	}
+	return id, err
+}
+
+func (r *recordingAPI) PurgeMissing(ctx context.Context, input map[string]any) (string, error) {
+	c := call{op: "purge", input: input}
+	id, err := r.Client.PurgeMissing(ctx, input)
+	c.id = id
+	if err == nil {
+		r.add(c)
+	}
+	return id, err
+}
+
 func (r *recordingAPI) snapshot() []call {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -150,7 +172,7 @@ func (l *logBuffer) String() string {
 // startPipeline wires config poller, engine, scheduler and the status
 // server as main does, with short timings, and returns the status server's
 // base URL and a stop function.
-func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dryRun bool, logs io.Writer) (string, func()) {
+func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dryRun bool, purgeAge time.Duration, logs io.Writer) (string, func()) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.MultiWriter(logs, testWriter{t}), &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -171,6 +193,7 @@ func startPipeline(t *testing.T, api pipeline.API, src pipeline.ConfigSource, dr
 	}
 	sched := pipeline.NewScheduler(pipeline.SchedulerOptions{
 		API: api, Config: poller.Current, Identify: true, DryRun: dryRun,
+		PurgeAge: purgeAge, PurgeEvery: time.Hour,
 		JobPoll: 200 * time.Millisecond, Logger: log, Status: rec,
 	})
 	srv := &status.Server{Recorder: rec, Engine: eng.Status, DryRun: dryRun}
@@ -245,7 +268,14 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool) {
 // dropFile copies the sample video into a new directory under the library.
 func dropFile(t *testing.T, library, dir string) (string, string) {
 	t.Helper()
-	data, err := os.ReadFile(env(t, "STASH_IT_MEDIA"))
+	return dropMedia(t, env(t, "STASH_IT_MEDIA"), library, dir)
+}
+
+// dropMedia copies src into a new directory dir under the library, as
+// clip.mp4.
+func dropMedia(t *testing.T, src, library, dir string) (string, string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +288,38 @@ func dropFile(t *testing.T, library, dir string) (string, string) {
 		t.Fatal(err)
 	}
 	return d, f
+}
+
+// sceneFile is one scene's file as stash has it.
+type sceneFile struct {
+	scene        string
+	missingSince *string
+}
+
+// sceneFiles maps each scene file path stash has to its scene.
+func sceneFiles(t *testing.T, c *stash.Client) map[string]sceneFile {
+	t.Helper()
+	var out struct {
+		FindScenes struct {
+			Scenes []struct {
+				ID    string `json:"id"`
+				Files []struct {
+					Path         string  `json:"path"`
+					MissingSince *string `json:"missing_since"`
+				} `json:"files"`
+			} `json:"scenes"`
+		} `json:"findScenes"`
+	}
+	if err := c.Do(context.Background(), `{ findScenes(filter: {per_page: -1}) { scenes { id files { path missing_since } } } }`, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]sceneFile{}
+	for _, s := range out.FindScenes.Scenes {
+		for _, f := range s.Files {
+			files[f.Path] = sceneFile{scene: s.ID, missingSince: f.MissingSince}
+		}
+	}
+	return files
 }
 
 func scenePaths(t *testing.T, c *stash.Client) []string {
@@ -336,16 +398,22 @@ func TestPipeline(t *testing.T) {
 		counter := &mutationCounter{}
 		client := stash.NewClient(url, "", &http.Client{Transport: counter, Timeout: time.Minute})
 		var logs logBuffer
-		base, stop := startPipeline(t, client, client, true, &logs)
+		base, stop := startPipeline(t, client, client, true, time.Hour, &logs)
 		dir, file := dropFile(t, library, "dry")
 		waitFor(t, 30*time.Second, func() bool {
 			s := logs.String()
 			return strings.Contains(s, "would call metadataIdentify") && strings.Contains(s, dir)
 		})
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 30*time.Second, func() bool { return strings.Contains(logs.String(), "would call verifyPaths") })
 		code, rep := getStatus(t, base)
 		stop()
 		if code != http.StatusOK || !rep.Healthy || !rep.DryRun || rep.LastScan == nil || rep.LastScan.Status != status.DryRun ||
-			!reflect.DeepEqual(rep.LastScan.Paths, []string{dir}) {
+			!reflect.DeepEqual(rep.LastScan.Paths, []string{dir}) ||
+			rep.LastVerify == nil || rep.LastVerify.Status != status.DryRun || !reflect.DeepEqual(rep.LastVerify.Paths, []string{dir}) ||
+			rep.LastPurge == nil || rep.LastPurge.Status != status.DryRun {
 			t.Errorf("dry-run status: healthz %d, report %+v", code, rep)
 		}
 		if n := counter.count(); n != 0 {
@@ -367,7 +435,7 @@ func TestPipeline(t *testing.T) {
 		client := stash.NewClient(url, "", nil)
 		api := &recordingAPI{Client: client, probe: probe}
 		var logs logBuffer
-		base, stop := startPipeline(t, api, client, false, &logs)
+		base, stop := startPipeline(t, api, client, false, 0, &logs)
 		if code, rep := getStatus(t, base); code != http.StatusOK || !rep.Healthy || rep.WatchedDirs < 1 || !rep.Stash.Reachable {
 			t.Errorf("before the drop: healthz %d, report %+v", code, rep)
 		}
@@ -412,4 +480,124 @@ func TestPipeline(t *testing.T) {
 			t.Errorf("scenes = %v, want only %s", got, file)
 		}
 	})
+}
+
+// TestRemovals covers deletes and moves: a deleted file is marked missing
+// and keeps its scene, a file moved into another watched directory is
+// re-linked by the scan of that directory, and the purge deletes only what
+// has been missing longer than its threshold.
+func TestRemovals(t *testing.T) {
+	url := env(t, "STASH_IT_URL")
+	library := env(t, "STASH_IT_LIBRARY")
+	media := env(t, "STASH_IT_MEDIA_DIR")
+	probe := stash.NewClient(url, "", nil)
+	client := stash.NewClient(url, "", nil)
+	api := &recordingAPI{Client: client, probe: probe}
+	var logs logBuffer
+	finished := func(logs *logBuffer, kind string) int {
+		return strings.Count(logs.String(), `msg="job finished" kind=`+kind)
+	}
+
+	_, stop := startPipeline(t, api, client, false, 0, &logs)
+	goneDir, goneFile := dropMedia(t, filepath.Join(media, "sample-b.mp4"), library, "rm-gone")
+	fromDir, fromFile := dropMedia(t, filepath.Join(media, "sample-c.mp4"), library, "rm-from")
+	toDir := filepath.Join(library, "rm-to")
+	if err := os.Mkdir(toDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 60*time.Second, func() bool {
+		f := sceneFiles(t, probe)
+		_, gone := f[goneFile]
+		_, from := f[fromFile]
+		return gone && from && activeJobs(t, probe) == 0
+	})
+	time.Sleep(3 * time.Second) // let the new rm-to directory settle too
+	waitFor(t, 30*time.Second, func() bool { return activeJobs(t, probe) == 0 })
+	before := sceneFiles(t, probe)
+	calls0 := len(api.snapshot())
+
+	// Delete one file and move the other into a watched directory.
+	toFile := filepath.Join(toDir, "clip.mp4")
+	if err := os.Remove(goneFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(fromFile, toFile); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 60*time.Second, func() bool {
+		f := sceneFiles(t, probe)
+		_, moved := f[toFile]
+		return f[goneFile].missingSince != nil && moved && activeJobs(t, probe) == 0
+	})
+	time.Sleep(3 * time.Second) // anything else the engine would send
+	waitFor(t, 30*time.Second, func() bool { return activeJobs(t, probe) == 0 })
+	stop()
+
+	var verifies []string
+	for _, c := range api.snapshot()[calls0:] {
+		switch c.op {
+		case "verify":
+			if c.input["purgeMissing"] != false {
+				t.Errorf("verify input %v does not turn purging off", c.input)
+			}
+			verifies = append(verifies, c.paths...)
+		case "purge":
+			t.Errorf("purge called with the purge off: %v", c.input)
+		}
+	}
+	slices.Sort(verifies)
+	if want := []string{fromDir, goneDir}; !reflect.DeepEqual(verifies, want) {
+		t.Errorf("verified %v, want the directories that lost a file %v", verifies, want)
+	}
+	after := sceneFiles(t, probe)
+	if g, ok := after[goneFile]; !ok || g.scene != before[goneFile].scene || g.missingSince == nil {
+		t.Errorf("deleted file = %+v (present %v), want its scene kept and the file marked missing", g, ok)
+	}
+	if m, ok := after[toFile]; !ok || m.scene != before[fromFile].scene || m.missingSince != nil {
+		t.Errorf("moved file = %+v (present %v), want scene %s re-linked and not missing", m, ok, before[fromFile].scene)
+	}
+	if _, ok := after[fromFile]; ok {
+		t.Errorf("old path of the moved file still in stash")
+	}
+
+	// The purge removes only what has been missing longer than its
+	// threshold: the deleted file above, not one that just went missing.
+	time.Sleep(5 * time.Second)
+	recentDir, recentFile := dropMedia(t, filepath.Join(media, "sample-d.mp4"), library, "rm-recent")
+	if _, err := probe.MetadataScan(context.Background(), map[string]any{"paths": []string{recentDir}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 60*time.Second, func() bool { _, ok := sceneFiles(t, probe)[recentFile]; return ok && activeJobs(t, probe) == 0 })
+	if err := os.Remove(recentFile); err != nil {
+		t.Fatal(err)
+	}
+	id, err := probe.VerifyPaths(context.Background(), map[string]any{"paths": []string{recentDir}, "purgeMissing": false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, err := stash.WaitJob(context.Background(), probe.FindJob, id, 200*time.Millisecond); err != nil || j.Status != stash.JobFinished {
+		t.Fatalf("verify of the recent file = %+v, %v", j, err)
+	}
+	if r := sceneFiles(t, probe)[recentFile]; r.missingSince == nil {
+		t.Fatal("recent file not marked missing")
+	}
+
+	api = &recordingAPI{Client: client, probe: probe}
+	var purgeLogs logBuffer
+	_, stop = startPipeline(t, api, client, false, 3*time.Second, &purgeLogs)
+	waitFor(t, 60*time.Second, func() bool { return finished(&purgeLogs, "purge") > 0 })
+	stop()
+	if calls := api.snapshot(); len(calls) != 1 || calls[0].op != "purge" {
+		t.Errorf("calls = %+v, want one purge", calls)
+	}
+	final := sceneFiles(t, probe)
+	if _, ok := final[goneFile]; ok {
+		t.Errorf("file missing for longer than the threshold was not purged")
+	}
+	if r, ok := final[recentFile]; !ok || r.missingSince == nil {
+		t.Errorf("recently missing file = %+v (present %v), want it kept", r, ok)
+	}
+	if _, ok := final[toFile]; !ok {
+		t.Errorf("moved file was purged")
+	}
 }

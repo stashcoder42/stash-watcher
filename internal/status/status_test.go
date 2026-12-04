@@ -78,7 +78,9 @@ func TestStatusJSON(t *testing.T) {
 	rec.JobStarted(KindIdentify, "8", []string{"/lib/a"})       // 4
 	rec.JobEnded(KindPurge, "9", nil, "FINISHED")               // 5, leaves identify in flight
 	rec.Error(KindScan, errors.New("boom"))                     // 6
+	rec.JobEnded(KindVerify, "10", []string{"/lib/x"}, "FINISHED")
 	rec.SetQueued([]string{"/lib/c", "/lib/b"})
+	rec.SetQueuedVerify([]string{"/lib/z", "/lib/y"})
 
 	code, body := get(t, srv.Handler(), "/status")
 	if code != http.StatusOK {
@@ -94,8 +96,10 @@ func TestStatusJSON(t *testing.T) {
 		Snapshot: Snapshot{
 			Stash:        Stash{Reachable: true, LastContact: at(1)},
 			QueuedPaths:  []string{"/lib/b", "/lib/c"},
+			QueuedVerify: []string{"/lib/y", "/lib/z"},
 			InFlight:     &Job{Kind: KindIdentify, ID: "8", Paths: []string{"/lib/a"}, Started: at(4)},
 			LastScan:     &Run{At: at(3), Job: "7", Paths: []string{"/lib/a"}, Status: "FINISHED"},
+			LastVerify:   &Run{At: at(7), Job: "10", Paths: []string{"/lib/x"}, Status: "FINISHED"},
 			LastPurge:    &Run{At: at(5), Job: "9", Status: "FINISHED"},
 			LastError:    &Error{At: at(6), Source: KindScan, Message: "boom"},
 			LastIdentify: nil,
@@ -105,7 +109,7 @@ func TestStatusJSON(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("status =\n%+v\nwant\n%+v\nbody %s", got, want, body)
 	}
-	for _, key := range []string{`"watchedDirs": 42`, `"pendingBatches": 4`, `"inFlight": {`, `"lastScan": {`, `"lastIdentify": null`, `"lastPurge": {`, `"lastError": {`, `"watching": true`} {
+	for _, key := range []string{`"watchedDirs": 42`, `"pendingBatches": 4`, `"inFlight": {`, `"lastScan": {`, `"lastIdentify": null`, `"lastVerify": {`, `"queuedVerify": [`, `"lastPurge": {`, `"lastError": {`, `"watching": true`} {
 		if !strings.Contains(body, key) {
 			t.Errorf("body lacks %s:\n%s", key, body)
 		}

@@ -133,13 +133,14 @@ type call struct {
 
 // fakeAPI runs jobs that end when the test releases them.
 type fakeAPI struct {
-	mu       sync.Mutex
-	calls    []call
-	jobs     map[string]string // id -> status
-	lastScan string
-	scanErr  error
-	release  chan string // job id to finish
-	started  chan string // op names, as calls arrive
+	mu        sync.Mutex
+	calls     []call
+	jobs      map[string]string // id -> status
+	lastScan  string
+	scanErr   error
+	verifyErr error
+	release   chan string // job id to finish
+	started   chan string // op names, as calls arrive
 }
 
 func newFakeAPI() *fakeAPI {
@@ -173,6 +174,23 @@ func (f *fakeAPI) MetadataScan(_ context.Context, input map[string]any) (string,
 func (f *fakeAPI) MetadataIdentify(_ context.Context, input map[string]any) (string, error) {
 	defer func() { f.started <- "identify" }()
 	return f.record("identify", input), nil
+}
+
+func (f *fakeAPI) VerifyPaths(_ context.Context, input map[string]any) (string, error) {
+	f.mu.Lock()
+	err := f.verifyErr
+	f.verifyErr = nil
+	f.mu.Unlock()
+	defer func() { f.started <- "verify" }()
+	if err != nil {
+		return "", err
+	}
+	return f.record("verify", input), nil
+}
+
+func (f *fakeAPI) PurgeMissing(_ context.Context, input map[string]any) (string, error) {
+	defer func() { f.started <- "purge" }()
+	return f.record("purge", input), nil
 }
 
 func (f *fakeAPI) FindJob(_ context.Context, id string) (*stash.Job, error) {
@@ -245,7 +263,7 @@ func TestSchedulerOneJobAtATimeThenIdentify(t *testing.T) {
 	batches, stop := startScheduler(t, api, SchedulerOptions{Config: func() *stash.Config { return withIdentify }, Identify: true})
 	defer stop()
 
-	batches <- watcher.Batch{Ready: []string{"/lib/a"}, Removed: []string{"/lib/gone"}}
+	batches <- watcher.Batch{Ready: []string{"/lib/a"}}
 	expectStart(t, api, "scan")
 	// While the scan runs, two more batches arrive; nothing new starts.
 	batches <- watcher.Batch{Ready: []string{"/lib/b"}}
@@ -536,5 +554,133 @@ func TestConfigPollerRetriesSoonAfterFailure(t *testing.T) {
 			t.Fatal("Run waited a full interval after a failed read")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestSchedulerVerifiesRemovalsFirstWithoutPurging(t *testing.T) {
+	api := newFakeAPI()
+	rec := status.NewRecorder(nil)
+	batches, stop := startScheduler(t, api, SchedulerOptions{Status: rec})
+	defer stop()
+
+	batches <- watcher.Batch{Ready: []string{"/lib/new"}, Removed: []string{"/lib/old"}}
+	expectStart(t, api, "verify")
+	// More removals and a ready directory arrive while the verify runs.
+	batches <- watcher.Batch{Removed: []string{"/lib/x", "/lib/x/y"}}
+	batches <- watcher.Batch{Ready: []string{"/lib/more"}}
+	expectNoStart(t, api)
+	if s := rec.Snapshot(); !slices.Equal(s.QueuedVerify, []string{"/lib/x", "/lib/x/y"}) {
+		t.Errorf("queued verify = %v", s.QueuedVerify)
+	}
+	api.release <- "1"
+	expectStart(t, api, "verify") // removals still go before the waiting scan
+	api.release <- "2"
+	expectStart(t, api, "scan")
+	api.release <- "3"
+	expectNoStart(t, api)
+
+	calls := api.snapshot()
+	want := []struct {
+		op    string
+		paths []string
+	}{
+		{"verify", []string{"/lib/old"}},
+		{"verify", []string{"/lib/x"}},
+		{"scan", []string{"/lib/more", "/lib/new"}},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %+v", calls)
+	}
+	for i, w := range want {
+		c := calls[i]
+		if c.op != w.op || !reflect.DeepEqual(c.input["paths"], w.paths) {
+			t.Errorf("call %d = %s %v, want %s %v", i, c.op, c.input["paths"], w.op, w.paths)
+		}
+		if c.op == "verify" && c.input["purgeMissing"] != false {
+			t.Errorf("verify input %v does not turn purging off", c.input)
+		}
+	}
+	if s := rec.Snapshot(); s.LastVerify == nil || s.LastVerify.Status != stash.JobFinished || !slices.Equal(s.LastVerify.Paths, []string{"/lib/x"}) {
+		t.Errorf("last verify = %+v", s.LastVerify)
+	}
+}
+
+func TestSchedulerRetriesRefusedVerify(t *testing.T) {
+	api := newFakeAPI()
+	api.verifyErr = errors.New("connection refused")
+	s := NewScheduler(SchedulerOptions{API: api, JobPoll: time.Millisecond, RetryDelay: 20 * time.Millisecond, Logger: quiet})
+	batches := make(chan watcher.Batch)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx, batches); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	batches <- watcher.Batch{Removed: []string{"/lib/a"}}
+	expectStart(t, api, "verify") // refused
+	batches <- watcher.Batch{Removed: []string{"/lib/b"}}
+	expectStart(t, api, "verify") // retried with the merged paths
+	calls := api.snapshot()
+	if len(calls) != 1 || !reflect.DeepEqual(calls[0].input["paths"], []string{"/lib/a", "/lib/b"}) {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestSchedulerPurgesAtStartAndPeriodically(t *testing.T) {
+	api := newFakeAPI()
+	now := time.Date(2026, 12, 4, 12, 30, 45, 500, time.FixedZone("x", 3600))
+	batches, stop := startScheduler(t, api, SchedulerOptions{
+		PurgeAge: 14 * 24 * time.Hour, PurgeEvery: 100 * time.Millisecond,
+		Now: func() time.Time { return now },
+	})
+	defer stop()
+
+	expectStart(t, api, "purge")
+	// Work that arrives during the purge goes first once it ends, even if
+	// the next purge is due by then.
+	batches <- watcher.Batch{Ready: []string{"/lib/a"}, Removed: []string{"/lib/b"}}
+	time.Sleep(150 * time.Millisecond)
+	api.release <- "1"
+	expectStart(t, api, "verify")
+	api.release <- "2"
+	expectStart(t, api, "scan")
+	api.release <- "3"
+	expectStart(t, api, "purge")
+	api.release <- "4"
+
+	calls := api.snapshot()
+	for _, i := range []int{0, 3} {
+		if calls[i].op != "purge" || !reflect.DeepEqual(calls[i].input, map[string]any{"missingSinceBefore": "2026-11-20T11:30:45Z"}) {
+			t.Errorf("call %d = %s %v, want a purge of what was missing before 14 days ago", i, calls[i].op, calls[i].input)
+		}
+	}
+}
+
+func TestSchedulerNoPurgeWhenAgeIsZero(t *testing.T) {
+	api := newFakeAPI()
+	batches, stop := startScheduler(t, api, SchedulerOptions{PurgeEvery: time.Millisecond})
+	defer stop()
+	expectNoStart(t, api)
+	batches <- watcher.Batch{Removed: []string{"/lib/a"}}
+	expectStart(t, api, "verify")
+	api.release <- "1"
+	expectNoStart(t, api)
+}
+
+func TestSchedulerDryRunVerifyAndPurge(t *testing.T) {
+	api := newFakeAPI()
+	rec := status.NewRecorder(nil)
+	s := NewScheduler(SchedulerOptions{API: api, DryRun: true, PurgeAge: time.Hour, Status: rec, Logger: quiet})
+	batches := make(chan watcher.Batch, 1)
+	batches <- watcher.Batch{Removed: []string{"/lib/a"}}
+	close(batches)
+	// Run returns by itself once the batches are closed and handled.
+	s.Run(context.Background(), batches)
+	if calls := api.snapshot(); len(calls) != 0 {
+		t.Fatalf("dry run called stash: %+v", calls)
+	}
+	snap := rec.Snapshot()
+	if snap.LastVerify == nil || snap.LastVerify.Status != status.DryRun || !slices.Equal(snap.LastVerify.Paths, []string{"/lib/a"}) ||
+		snap.LastPurge == nil || snap.LastPurge.Status != status.DryRun {
+		t.Fatalf("dry run: %+v", snap)
 	}
 }

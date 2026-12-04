@@ -1,7 +1,7 @@
 // Package watcher watches directory trees and reports, per directory, when
 // the files changed in it have finished being written. It knows nothing about
 // stash: it takes root paths and a Filter, and emits Batches of ready
-// directories and removed paths.
+// directories and of directories that lost files or subdirectories.
 //
 // A directory is ready when it has had no events for Timings.Quiet and every
 // changed file in it has kept the same size and mtime for Timings.Settle, or
@@ -40,7 +40,10 @@ func (realClock) Now() time.Time { return time.Now() }
 type Batch struct {
 	// Ready are directories whose changes have settled (or hit MaxWait).
 	Ready []string
-	// Removed are paths that were deleted or renamed away.
+	// Removed are the directories to check for deleted files: each
+	// directory that was deleted or renamed away, and the directory that
+	// held each deleted or renamed-away file. A removed path the engine was
+	// not watching as a directory counts as a file.
 	Removed []string
 }
 
@@ -258,15 +261,27 @@ func (e *Engine) handle(ev fsnotify.Event, now time.Time) {
 
 func (e *Engine) handleRemove(path string, now time.Time) {
 	_, wasDir := e.watched[path]
+	if _, seen := e.removed[path]; seen && !wasDir {
+		// A deleted directory is reported twice (by its own watch and by
+		// its parent's); the second time it is no longer watched and would
+		// pass for a file.
+		return
+	}
 	e.unwatchTree(path)
 	e.dropPending(path)
 	if e.filter.Skip(path, wasDir) {
 		return
 	}
+	dir := path
+	if !wasDir {
+		// Stash finds files to verify by their folder, so a file is
+		// checked through the directory that held it.
+		dir = filepath.Dir(path)
+	}
 	if len(e.removed) == 0 {
 		e.removedFirst = now
 	}
-	e.removed[path] = struct{}{}
+	e.removed[dir] = struct{}{}
 	e.removedLast = now
 }
 

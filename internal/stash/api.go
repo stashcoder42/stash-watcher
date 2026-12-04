@@ -160,6 +160,29 @@ func (c *Client) MetadataIdentify(ctx context.Context, input map[string]any) (st
 	return out.ID, err
 }
 
+// VerifyPaths starts a job that checks the files and folders under input's
+// paths and marks the ones that no longer exist as missing. input is a
+// VerifyPathsInput.
+func (c *Client) VerifyPaths(ctx context.Context, input map[string]any) (string, error) {
+	var out struct {
+		ID string `json:"verifyPaths"`
+	}
+	err := c.Do(ctx, `mutation StashWatcherVerify($input: VerifyPathsInput!) { verifyPaths(input: $input) }`,
+		map[string]any{"input": input}, &out)
+	return out.ID, err
+}
+
+// PurgeMissing starts a job that deletes files and folders marked missing.
+// input is a PurgeMissingInput.
+func (c *Client) PurgeMissing(ctx context.Context, input map[string]any) (string, error) {
+	var out struct {
+		ID string `json:"purgeMissing"`
+	}
+	err := c.Do(ctx, `mutation StashWatcherPurge($input: PurgeMissingInput!) { purgeMissing(input: $input) }`,
+		map[string]any{"input": input}, &out)
+	return out.ID, err
+}
+
 // Job statuses that mean a job has ended.
 const (
 	JobFinished  = "FINISHED"

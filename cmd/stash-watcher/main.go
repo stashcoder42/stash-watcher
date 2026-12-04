@@ -37,6 +37,7 @@ const (
 	envIdentify       = "WATCH_IDENTIFY"
 	envDryRun         = "WATCH_DRY_RUN"
 	envConfigInterval = "WATCH_CONFIG_INTERVAL"
+	envPurgeDays      = "WATCH_PURGE_DAYS"
 	envHTTPAddr       = "WATCH_HTTP_ADDR"
 	envLogLevel       = "WATCH_LOG_LEVEL"
 	envLogFormat      = "WATCH_LOG_FORMAT"
@@ -67,6 +68,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	purgeDays, err := registerPurgeDays(fs, os.Getenv)
+	if err != nil {
+		return err
+	}
 	httpAddr := fs.String("http-addr", envOr(envHTTPAddr, ":9998"), "listen address for /healthz and /status (env "+envHTTPAddr+")")
 	logLevel := fs.String("log-level", envOr(envLogLevel, "info"), "log level: debug, info, warn or error (env "+envLogLevel+")")
 	logFormat := fs.String("log-format", envOr(envLogFormat, "text"), "log format: text (logfmt) or json (env "+envLogFormat+")")
@@ -93,6 +98,9 @@ func run() error {
 	if *configInterval <= 0 {
 		return fmt.Errorf("config-interval must be positive, got %s", *configInterval)
 	}
+	if *purgeDays < 0 {
+		return fmt.Errorf("purge-days must not be negative, got %d", *purgeDays)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -116,7 +124,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("http: %w", err)
 	}
-	log.Info("starting", "version", version.String(), "stash", *stashURL, "identify", identify, "dryRun", dryRun)
+	log.Info("starting", "version", version.String(), "stash", *stashURL, "identify", identify, "dryRun", dryRun, "purgeDays", *purgeDays)
 
 	client := stash.NewClient(*stashURL, os.Getenv(envAPIKey), nil)
 	poller := &pipeline.ConfigPoller{
@@ -144,6 +152,7 @@ func run() error {
 		Config:   poller.Current,
 		Identify: identify,
 		DryRun:   dryRun,
+		PurgeAge: time.Duration(*purgeDays) * 24 * time.Hour,
 		Logger:   log,
 		Status:   rec,
 	})
@@ -174,6 +183,25 @@ func registerConfigInterval(fs *flag.FlagSet, getenv func(string) string) (*time
 	}
 	fs.DurationVar(&d, "config-interval", d, "how often stash's configuration is re-read (env "+envConfigInterval+")")
 	return &d, nil
+}
+
+// defaultPurgeDays is how long a file stays marked missing before the daily
+// purge deletes it from stash.
+const defaultPurgeDays = 14
+
+// registerPurgeDays adds -purge-days to fs: defaultPurgeDays, overridden by
+// WATCH_PURGE_DAYS when set, and by the flag over both. 0 turns the purge
+// off. getenv is os.Getenv in production.
+func registerPurgeDays(fs *flag.FlagSet, getenv func(string) string) (*int, error) {
+	days := defaultPurgeDays
+	if v := getenv(envPurgeDays); v != "" {
+		var err error
+		if days, err = strconv.Atoi(v); err != nil {
+			return nil, fmt.Errorf("%s: %w", envPurgeDays, err)
+		}
+	}
+	fs.IntVar(&days, "purge-days", days, "once a day, purge files missing for longer than this many days; 0 turns the purge off (env "+envPurgeDays+")")
+	return &days, nil
 }
 
 // newLogger returns a slog logger writing to w at level in format (text or

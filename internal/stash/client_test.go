@@ -147,6 +147,10 @@ func TestMutationsAndFindJob(t *testing.T) {
 			return map[string]any{"data": map[string]any{"metadataScan": "7"}}
 		case strings.Contains(req.Query, "metadataIdentify"):
 			return map[string]any{"data": map[string]any{"metadataIdentify": "8"}}
+		case strings.Contains(req.Query, "verifyPaths(input: $input)"):
+			return map[string]any{"data": map[string]any{"verifyPaths": "9"}}
+		case strings.Contains(req.Query, "purgeMissing(input: $input)"):
+			return map[string]any{"data": map[string]any{"purgeMissing": "10"}}
 		default:
 			return map[string]any{"data": map[string]any{"findJob": map[string]any{"id": "7", "status": "RUNNING"}}}
 		}
@@ -169,6 +173,18 @@ func TestMutationsAndFindJob(t *testing.T) {
 	}
 	if got[2].Variables["id"] != "7" {
 		t.Errorf("findJob variables = %v", got[2].Variables)
+	}
+	if id, err := c.VerifyPaths(ctx, map[string]any{"paths": []string{"/lib/b"}, "purgeMissing": false}); err != nil || id != "9" {
+		t.Fatalf("verify = %q, %v", id, err)
+	}
+	if in := got[3].Variables["input"].(map[string]any); !reflect.DeepEqual(in, map[string]any{"paths": []any{"/lib/b"}, "purgeMissing": false}) {
+		t.Errorf("verify input = %v", in)
+	}
+	if id, err := c.PurgeMissing(ctx, map[string]any{"missingSinceBefore": "2026-11-20T00:00:00Z"}); err != nil || id != "10" {
+		t.Fatalf("purge = %q, %v", id, err)
+	}
+	if in := got[4].Variables["input"].(map[string]any); in["missingSinceBefore"] != "2026-11-20T00:00:00Z" {
+		t.Errorf("purge input = %v", in)
 	}
 }
 
