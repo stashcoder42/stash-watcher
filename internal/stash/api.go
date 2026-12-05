@@ -3,6 +3,7 @@ package stash
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -181,6 +182,48 @@ func (c *Client) PurgeMissing(ctx context.Context, input map[string]any) (string
 	err := c.Do(ctx, `mutation StashWatcherPurge($input: PurgeMissingInput!) { purgeMissing(input: $input) }`,
 		map[string]any{"input": input}, &out)
 	return out.ID, err
+}
+
+const scenesByPathQuery = `query StashWatcherScenesByPath($path: String!) {
+  findScenes(scene_filter: {path: {value: $path, modifier: EQUALS}}, filter: {per_page: -1}) {
+    scenes { id organized files { path } }
+  }
+}`
+
+type sceneByPath struct {
+	ID        string `json:"id"`
+	Organized bool   `json:"organized"`
+	Files     []struct {
+		Path string `json:"path"`
+	} `json:"files"`
+}
+
+// UnorganizedSceneIDs returns the ids of the scenes that are not organized
+// and have one of files as a file, without duplicates.
+func (c *Client) UnorganizedSceneIDs(ctx context.Context, files []string) ([]string, error) {
+	var ids []string
+	for _, f := range files {
+		var out struct {
+			FindScenes struct {
+				Scenes []sceneByPath `json:"scenes"`
+			} `json:"findScenes"`
+		}
+		if err := c.Do(ctx, scenesByPathQuery, map[string]any{"path": f}, &out); err != nil {
+			return nil, err
+		}
+		for _, s := range out.FindScenes.Scenes {
+			// The filter is a case-insensitive SQL LIKE, in which _ and %
+			// are wildcards; keep only exact matches.
+			exact := false
+			for _, sf := range s.Files {
+				exact = exact || sf.Path == f
+			}
+			if exact && !s.Organized && !slices.Contains(ids, s.ID) {
+				ids = append(ids, s.ID)
+			}
+		}
+	}
+	return ids, nil
 }
 
 // Job statuses that mean a job has ended.

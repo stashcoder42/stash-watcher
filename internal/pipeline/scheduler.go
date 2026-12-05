@@ -22,6 +22,7 @@ type API interface {
 	VerifyPaths(ctx context.Context, input map[string]any) (string, error)
 	PurgeMissing(ctx context.Context, input map[string]any) (string, error)
 	FindJob(ctx context.Context, id string) (*stash.Job, error)
+	UnorganizedSceneIDs(ctx context.Context, files []string) ([]string, error)
 }
 
 // DefaultPurgeEvery is how often the purge of long-missing files runs.
@@ -54,9 +55,9 @@ type SchedulerOptions struct {
 }
 
 // Scheduler runs one stash job at a time: verifyPaths for directories that
-// lost files, metadataScan (then identify) for ready directories, and the
-// periodic purgeMissing, in that order of priority. Directories that arrive
-// while a job runs are merged into the next job of their kind.
+// lost files, metadataScan (then identify) for ready directories and files,
+// and the periodic purgeMissing, in that order of priority. Paths that
+// arrive while a job runs are merged into the next job of their kind.
 type Scheduler struct {
 	opts SchedulerOptions
 }
@@ -87,7 +88,8 @@ func NewScheduler(opts SchedulerOptions) *Scheduler {
 // Run takes batches until the channel closes or ctx ends, and returns once
 // the job in flight (if any) has been followed to its end.
 func (s *Scheduler) Run(ctx context.Context, batches <-chan watcher.Batch) {
-	scans := map[string]struct{}{}
+	// scans maps each path to scan to whether it is a file.
+	scans := map[string]bool{}
 	verifies := map[string]struct{}{}
 	var (
 		busy      bool
@@ -106,6 +108,28 @@ func (s *Scheduler) Run(ctx context.Context, batches <-chan watcher.Batch) {
 		clear(set)
 		return paths
 	}
+	takeScans := func() (dirs, files []string) {
+		for p, isFile := range scans {
+			if isFile {
+				files = append(files, p)
+			} else {
+				dirs = append(dirs, p)
+			}
+		}
+		clear(scans)
+		dirs = watcher.Collapse(dirs)
+		return dirs, watcher.DropUnder(watcher.Collapse(files), dirs)
+	}
+	addScans := func(dirs, files []string) {
+		for _, p := range files {
+			if _, ok := scans[p]; !ok {
+				scans[p] = true
+			}
+		}
+		for _, p := range dirs {
+			scans[p] = false
+		}
+	}
 	start := func() {
 		if busy || retry != nil {
 			return
@@ -116,8 +140,8 @@ func (s *Scheduler) Run(ctx context.Context, batches <-chan watcher.Batch) {
 			paths := take(verifies)
 			job = func() runResult { return s.verify(ctx, paths) }
 		case len(scans) > 0:
-			paths := take(scans)
-			job = func() runResult { return s.scan(ctx, paths) }
+			dirs, files := takeScans()
+			job = func() runResult { return s.scan(ctx, dirs, files) }
 		case purgeDue:
 			purgeDue = false
 			job = func() runResult { return s.purge(ctx) }
@@ -143,9 +167,7 @@ func (s *Scheduler) Run(ctx context.Context, batches <-chan watcher.Batch) {
 			for _, p := range b.Removed {
 				verifies[p] = struct{}{}
 			}
-			for _, p := range b.Ready {
-				scans[p] = struct{}{}
-			}
+			addScans(b.Ready, b.Files)
 		case r := <-done:
 			busy = false
 			if r.retry {
@@ -155,9 +177,7 @@ func (s *Scheduler) Run(ctx context.Context, batches <-chan watcher.Batch) {
 						verifies[p] = struct{}{}
 					}
 				case status.KindScan:
-					for _, p := range r.paths {
-						scans[p] = struct{}{}
-					}
+					addScans(r.paths, r.files)
 				case status.KindPurge:
 					purgeDue = true
 				}
@@ -177,7 +197,8 @@ func (s *Scheduler) Run(ctx context.Context, batches <-chan watcher.Batch) {
 type runResult struct {
 	kind  string
 	paths []string
-	retry bool // the job was not started and should be tried again
+	files []string // files of a scan, apart from its directories in paths
+	retry bool     // the job was not started and should be tried again
 }
 
 // submit starts one job with start (the mutation named mutation) and
@@ -187,7 +208,7 @@ func (s *Scheduler) submit(ctx context.Context, kind, mutation string, start fun
 	log := s.opts.Logger
 	rec := s.opts.Status
 	if s.opts.DryRun {
-		log.Info("dry run: would call "+mutation, "input", input)
+		log.Info("dry run: would call "+mutation, "paths", paths, "input", input)
 		rec.JobEnded(kind, "", paths, status.DryRun)
 		return true, false
 	}
@@ -203,9 +224,14 @@ func (s *Scheduler) submit(ctx context.Context, kind, mutation string, start fun
 	return s.wait(ctx, kind, id, paths), false
 }
 
-// scan scans paths, waits for the scan job, then identifies the same paths
-// and waits for that job too, so only one job of ours runs at a time.
-func (s *Scheduler) scan(ctx context.Context, paths []string) runResult {
+// scan scans dirs and files in one job and waits for it, then identifies
+// them and waits for that too, so only one job of ours runs at a time.
+// Directories are identified by path. Files are identified by the ids of
+// their scenes: stash matches identify paths as folders only, and a file
+// is named on its own so the rest of its directory is left alone.
+func (s *Scheduler) scan(ctx context.Context, dirs, files []string) runResult {
+	res := runResult{kind: status.KindScan, paths: dirs, files: files}
+	paths := slices.Sorted(slices.Values(slices.Concat(dirs, files)))
 	cfg := s.opts.Config()
 	scanInput := map[string]any{}
 	if cfg != nil {
@@ -217,22 +243,51 @@ func (s *Scheduler) scan(ctx context.Context, paths []string) runResult {
 		s.opts.Logger.Info("scan will be retried", "paths", paths, "in", s.opts.RetryDelay)
 	}
 	if !finished {
-		return runResult{kind: status.KindScan, paths: paths, retry: refused}
+		res.retry = refused
+		return res
 	}
 
 	if !s.opts.Identify {
-		return runResult{kind: status.KindScan, paths: paths}
+		return res
 	}
 	if !cfg.HasIdentifySources() {
 		s.opts.Logger.Debug("identify skipped: no identify sources saved in stash's defaults", "paths", paths)
-		return runResult{kind: status.KindScan, paths: paths}
+		return res
+	}
+	// A refused identify is not retried: the files are in stash already.
+	if len(dirs) > 0 {
+		idInput := map[string]any{}
+		maps.Copy(idInput, cfg.IdentifyDefaults)
+		idInput["paths"] = dirs
+		s.submit(ctx, status.KindIdentify, "metadataIdentify", s.opts.API.MetadataIdentify, idInput, dirs)
+	}
+	if len(files) > 0 {
+		s.identifyFiles(ctx, cfg, files)
+	}
+	return res
+}
+
+// identifyFiles identifies the scenes of files that are not organized, as
+// stash's identify by path skips organized scenes.
+func (s *Scheduler) identifyFiles(ctx context.Context, cfg *stash.Config, files []string) {
+	log := s.opts.Logger
+	ids, err := s.opts.API.UnorganizedSceneIDs(ctx, files)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Error("cannot find the scenes to identify", "files", files, "err", err)
+			s.opts.Status.Error(status.KindIdentify, err)
+		}
+		return
+	}
+	if len(ids) == 0 && !s.opts.DryRun {
+		// Images, galleries and organized scenes are not identified.
+		log.Debug("identify skipped: no unorganized scenes for the files", "files", files)
+		return
 	}
 	idInput := map[string]any{}
 	maps.Copy(idInput, cfg.IdentifyDefaults)
-	idInput["paths"] = paths
-	// A refused identify is not retried: the files are in stash already.
-	s.submit(ctx, status.KindIdentify, "metadataIdentify", s.opts.API.MetadataIdentify, idInput, paths)
-	return runResult{kind: status.KindScan, paths: paths}
+	idInput["sceneIDs"] = ids
+	s.submit(ctx, status.KindIdentify, "metadataIdentify", s.opts.API.MetadataIdentify, idInput, files)
 }
 
 // verify asks stash to mark the files under paths that no longer exist as

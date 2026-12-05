@@ -154,6 +154,16 @@ func within(path, dir string) bool {
 	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
+// DropUnder returns paths without the ones at or under any of dirs.
+func DropUnder(paths, dirs []string) []string {
+	if len(dirs) == 0 {
+		return paths
+	}
+	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool {
+		return slices.ContainsFunc(dirs, func(d string) bool { return within(p, d) })
+	})
+}
+
 // Collapse returns paths sorted, without any path that lies under another
 // path in the set.
 func Collapse(paths []string) []string { return collapse(paths) }

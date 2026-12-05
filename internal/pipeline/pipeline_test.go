@@ -141,6 +141,9 @@ type fakeAPI struct {
 	verifyErr error
 	release   chan string // job id to finish
 	started   chan string // op names, as calls arrive
+	// sceneIDs answers UnorganizedSceneIDs per file.
+	sceneIDs map[string][]string
+	lookups  [][]string
 }
 
 func newFakeAPI() *fakeAPI {
@@ -208,6 +211,17 @@ func (f *fakeAPI) FindJob(_ context.Context, id string) (*stash.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return &stash.Job{ID: id, Status: f.jobs[id]}, nil
+}
+
+func (f *fakeAPI) UnorganizedSceneIDs(_ context.Context, files []string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups = append(f.lookups, files)
+	var ids []string
+	for _, file := range files {
+		ids = append(ids, f.sceneIDs[file]...)
+	}
+	return ids, nil
 }
 
 func (f *fakeAPI) snapshot() []call {
@@ -309,6 +323,102 @@ func TestSchedulerOneJobAtATimeThenIdentify(t *testing.T) {
 	}
 }
 
+// TestSchedulerIdentifiesFilesByScene covers loose files: they are scanned
+// with the directories in one job, but identified by their scenes' ids,
+// since stash matches identify paths as folders only.
+func TestSchedulerIdentifiesFilesByScene(t *testing.T) {
+	api := newFakeAPI()
+	api.sceneIDs = map[string][]string{"/lib/x.mp4": {"7"}, "/lib/y.mp4": {"8"}}
+	batches, stop := startScheduler(t, api, SchedulerOptions{Config: func() *stash.Config { return withIdentify }, Identify: true})
+	defer stop()
+
+	batches <- watcher.Batch{Ready: []string{"/lib/new"}, Files: []string{"/lib/x.mp4"}}
+	expectStart(t, api, "scan")
+	// Arriving while the scan runs: a file under a queued directory is
+	// absorbed by it.
+	batches <- watcher.Batch{Ready: []string{"/lib/new2"}, Files: []string{"/lib/new2/z.mp4", "/lib/y.mp4", "/lib/img.jpg"}}
+	api.release <- "1"
+	expectStart(t, api, "identify")
+	api.release <- "2"
+	expectStart(t, api, "identify")
+	api.release <- "3"
+	expectStart(t, api, "scan")
+	api.release <- "4"
+	expectStart(t, api, "identify")
+	api.release <- "5"
+	expectStart(t, api, "identify")
+	api.release <- "6"
+
+	calls := api.snapshot()
+	want := []struct {
+		op, key string
+		value   []string
+	}{
+		{"scan", "paths", []string{"/lib/new", "/lib/x.mp4"}},
+		{"identify", "paths", []string{"/lib/new"}},
+		{"identify", "sceneIDs", []string{"7"}},
+		{"scan", "paths", []string{"/lib/img.jpg", "/lib/new2", "/lib/y.mp4"}},
+		{"identify", "paths", []string{"/lib/new2"}},
+		{"identify", "sceneIDs", []string{"8"}},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %+v", calls)
+	}
+	for i, w := range want {
+		c := calls[i]
+		if c.op != w.op || !reflect.DeepEqual(c.input[w.key], w.value) {
+			t.Errorf("call %d = %s %v, want %s %s %v", i, c.op, c.input, w.op, w.key, w.value)
+		}
+		if c.op == "identify" && w.key == "sceneIDs" {
+			if _, ok := c.input["paths"]; ok {
+				t.Errorf("call %d identifies by scene but names paths too (stash would ignore them): %v", i, c.input)
+			}
+			if c.input["sources"] == nil {
+				t.Errorf("call %d lacks the saved identify defaults: %v", i, c.input)
+			}
+		}
+	}
+	if want := [][]string{{"/lib/x.mp4"}, {"/lib/img.jpg", "/lib/y.mp4"}}; !reflect.DeepEqual(api.lookups, want) {
+		t.Errorf("scene lookups = %v, want %v", api.lookups, want)
+	}
+}
+
+func TestSchedulerSkipsIdentifyOfFilesWithoutScenes(t *testing.T) {
+	api := newFakeAPI()
+	batches, stop := startScheduler(t, api, SchedulerOptions{Config: func() *stash.Config { return withIdentify }, Identify: true})
+	defer stop()
+	batches <- watcher.Batch{Files: []string{"/lib/img.jpg"}}
+	expectStart(t, api, "scan")
+	api.release <- "1"
+	batches <- watcher.Batch{Files: []string{"/lib/b.jpg"}}
+	expectStart(t, api, "scan")
+	if calls := api.snapshot(); len(calls) != 2 || calls[1].op != "scan" {
+		t.Fatalf("calls = %+v, want two scans and no identify", calls)
+	}
+}
+
+func TestSchedulerRetriesRefusedScanOfFiles(t *testing.T) {
+	api := newFakeAPI()
+	api.scanErr = errors.New("connection refused")
+	api.sceneIDs = map[string][]string{"/lib/x.mp4": {"7"}}
+	s := NewScheduler(SchedulerOptions{API: api, Config: func() *stash.Config { return withIdentify }, Identify: true,
+		JobPoll: time.Millisecond, RetryDelay: 20 * time.Millisecond, Logger: quiet})
+	batches := make(chan watcher.Batch)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx, batches); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	batches <- watcher.Batch{Files: []string{"/lib/x.mp4"}}
+	expectStart(t, api, "scan") // refused
+	expectStart(t, api, "scan") // retried, still a file
+	api.release <- "1"
+	expectStart(t, api, "identify")
+	if calls := api.snapshot(); len(calls) != 2 || !reflect.DeepEqual(calls[1].input["sceneIDs"], []string{"7"}) {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
 func TestSchedulerSkipsIdentify(t *testing.T) {
 	for name, opts := range map[string]SchedulerOptions{
 		"disabled":   {Config: func() *stash.Config { return withIdentify }, Identify: false},
@@ -368,9 +478,10 @@ func TestSchedulerRetriesRefusedScan(t *testing.T) {
 
 func TestSchedulerDryRunCallsNothing(t *testing.T) {
 	api := newFakeAPI()
+	api.sceneIDs = map[string][]string{"/lib/x.mp4": {"7"}}
 	batches, stop := startScheduler(t, api, SchedulerOptions{Config: func() *stash.Config { return withIdentify }, Identify: true, DryRun: true})
 	batches <- watcher.Batch{Ready: []string{"/lib/a"}}
-	batches <- watcher.Batch{Ready: []string{"/lib/b"}}
+	batches <- watcher.Batch{Ready: []string{"/lib/b"}, Files: []string{"/lib/x.mp4", "/lib/new.mp4"}}
 	close(batches)
 	stop()
 	if calls := api.snapshot(); len(calls) != 0 {

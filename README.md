@@ -12,10 +12,16 @@ and stash plugins cannot run as services (stashapp/stash#5118).
 Status: the watch engine and the scan pipeline are in. The engine watches
 every stash library path and reports a directory once its changed files have
 settled (30s with no events, 15s with unchanged size and mtime, 30 min cap).
-Ready directories become one `metadataScan` at a time with stash's saved scan
-defaults; directories that settle while a job runs are merged into the next
-scan. After a scan job finishes, `metadataIdentify` runs on the same paths
-with the saved identify defaults, when they name a source. When files or
+A directory created while watching (a release copied or moved in) is reported
+whole. Files that change directly in a directory that was already there (a
+loose file dropped into a library root) are reported one by one, so the rest
+of that directory is not scanned or identified again. Ready directories and
+files become one `metadataScan` at a time with stash's saved scan defaults;
+paths that settle while a job runs are merged into the next scan. After a scan
+job finishes, `metadataIdentify` runs with the saved identify defaults, when
+they name a source: on the same directories by path, and on the unorganized
+scenes of the files by scene id (stash matches identify paths as folders
+only). When files or
 directories are deleted or moved away, `verifyPaths` (with `purgeMissing:
 false`) checks the directories that lost them, so stash marks the files
 missing and keeps their scenes; a moved file is re-linked by the scan of its
@@ -70,8 +76,8 @@ restarts.
 |---|---|
 | `version`, `dryRun`, `healthy` | build, `WATCH_DRY_RUN`, and the `/healthz` verdict |
 | `watchedDirs` | directories with a watch |
-| `pendingBatches` | directories waiting: still settling, or ready and queued for the next scan |
-| `queuedPaths` | the ready directories queued for the next scan |
+| `pendingBatches` | directories and files waiting: still settling, or ready and queued for the next scan |
+| `queuedPaths` | the ready directories and files queued for the next scan |
 | `queuedVerify` | the directories queued to be checked for deleted files |
 | `inFlight` | the job of ours stash is running (`kind`, `id`, `paths`, `started`), or null |
 | `lastScan`, `lastIdentify`, `lastVerify`, `lastPurge` | how the last job of each kind ended (`at`, `job`, `paths`, `status`), or null; `status` is stash's job status, `GONE` (left stash's job list unseen) or `DRY_RUN` |

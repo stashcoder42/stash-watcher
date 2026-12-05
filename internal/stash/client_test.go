@@ -219,3 +219,31 @@ func TestWaitJob(t *testing.T) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
 }
+
+func TestUnorganizedSceneIDs(t *testing.T) {
+	scenes := map[string][]any{
+		"/lib/a_b.mp4": {
+			map[string]any{"id": "1", "organized": false, "files": []any{map[string]any{"path": "/lib/a_b.mp4"}}},
+			// a LIKE match on the wildcard _, not this file
+			map[string]any{"id": "2", "organized": false, "files": []any{map[string]any{"path": "/lib/axb.mp4"}}},
+		},
+		"/lib/done.mp4": {
+			map[string]any{"id": "3", "organized": true, "files": []any{map[string]any{"path": "/lib/done.mp4"}}},
+		},
+		"/lib/dup.mp4": {
+			map[string]any{"id": "1", "organized": false, "files": []any{map[string]any{"path": "/lib/a_b.mp4"}, map[string]any{"path": "/lib/dup.mp4"}}},
+		},
+	}
+	srv := fakeStash(t, func(req gqlRequest, _ http.Header) any {
+		if !strings.Contains(req.Query, "findScenes") || !strings.Contains(req.Query, "EQUALS") {
+			t.Errorf("query = %s", req.Query)
+		}
+		path, _ := req.Variables["path"].(string)
+		return map[string]any{"data": map[string]any{"findScenes": map[string]any{"scenes": scenes[path]}}}
+	})
+	ids, err := NewClient(srv.URL, "", nil).UnorganizedSceneIDs(context.Background(),
+		[]string{"/lib/a_b.mp4", "/lib/done.mp4", "/lib/dup.mp4", "/lib/none.mp4"})
+	if err != nil || !reflect.DeepEqual(ids, []string{"1"}) {
+		t.Fatalf("ids = %v, %v; want [1]", ids, err)
+	}
+}

@@ -67,6 +67,7 @@ func (m *mutationCounter) count() int {
 type call struct {
 	op        string
 	paths     []string
+	sceneIDs  []string
 	input     map[string]any
 	id        string
 	scanState string
@@ -83,7 +84,9 @@ type recordingAPI struct {
 }
 
 func (r *recordingAPI) note(ctx context.Context, op string, input map[string]any) call {
-	c := call{op: op, paths: input["paths"].([]string)}
+	paths, _ := input["paths"].([]string)
+	ids, _ := input["sceneIDs"].([]string)
+	c := call{op: op, paths: paths, sceneIDs: ids}
 	r.mu.Lock()
 	last := r.lastScan
 	r.mu.Unlock()
@@ -604,5 +607,143 @@ func TestRemovals(t *testing.T) {
 	}
 	if _, ok := final[toFile]; !ok {
 		t.Errorf("moved file was purged")
+	}
+}
+
+// sceneState is what the loose-file test checks on a scene.
+type sceneState struct {
+	ID        string
+	UpdatedAt string
+	Tags      []string
+}
+
+// sceneByFile returns the scene that has file, or nil.
+func sceneByFile(t *testing.T, c *stash.Client, file string) *sceneState {
+	t.Helper()
+	var out struct {
+		FindScenes struct {
+			Scenes []struct {
+				ID        string `json:"id"`
+				UpdatedAt string `json:"updated_at"`
+				Tags      []struct {
+					Name string `json:"name"`
+				} `json:"tags"`
+				Files []struct {
+					Path string `json:"path"`
+				} `json:"files"`
+			} `json:"scenes"`
+		} `json:"findScenes"`
+	}
+	if err := c.Do(context.Background(), `{ findScenes(filter: {per_page: -1}) { scenes { id updated_at tags { name } files { path } } } }`, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range out.FindScenes.Scenes {
+		for _, f := range s.Files {
+			if f.Path == file {
+				st := &sceneState{ID: s.ID, UpdatedAt: s.UpdatedAt}
+				for _, tag := range s.Tags {
+					st.Tags = append(st.Tags, tag.Name)
+				}
+				return st
+			}
+		}
+	}
+	return nil
+}
+
+// runJob starts a job with start and waits for it to finish.
+func runJob(t *testing.T, c *stash.Client, start func(context.Context, map[string]any) (string, error), input map[string]any) {
+	t.Helper()
+	id, err := start(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, err := stash.WaitJob(context.Background(), c.FindJob, id, 200*time.Millisecond); err != nil || j.Status != stash.JobFinished {
+		t.Fatalf("job %s = %+v, %v", id, j, err)
+	}
+}
+
+// TestLooseFileInExistingDir drops a file into a directory that already
+// holds an identified scene. Only the new file is scanned and identified:
+// a tag that the auto-tagger would now give both files lands only on the
+// new scene, and the old scene is not touched.
+func TestLooseFileInExistingDir(t *testing.T) {
+	url := env(t, "STASH_IT_URL")
+	library := env(t, "STASH_IT_LIBRARY")
+	media := env(t, "STASH_IT_MEDIA_DIR")
+	probe := stash.NewClient(url, "", nil)
+	ctx := context.Background()
+
+	// The existing directory and its scene, scanned and identified before
+	// the watcher starts.
+	dir := filepath.Join(library, "loose")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	copyFile := func(src, dst string) {
+		t.Helper()
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldFile := filepath.Join(dir, "looseclip-old.mp4")
+	copyFile(filepath.Join(media, "sample-e.mp4"), oldFile)
+	runJob(t, probe, probe.MetadataScan, map[string]any{"paths": []string{dir}})
+	waitFor(t, 30*time.Second, func() bool { return activeJobs(t, probe) == 0 })
+	runJob(t, probe, probe.MetadataIdentify, map[string]any{
+		"sources": []any{map[string]any{"source": map[string]any{"scraper_id": "builtin_autotag"}}},
+		"paths":   []string{dir},
+	})
+	before := sceneByFile(t, probe, oldFile)
+	if before == nil || len(before.Tags) != 0 {
+		t.Fatalf("old scene = %+v, want one with no tags", before)
+	}
+	// From now on the auto-tagger tags any scene whose path has "looseclip".
+	if err := probe.Do(ctx, `mutation { tagCreate(input: {name: "looseclip"}) { id } }`, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond) // so a touched scene would get a new updated_at
+
+	client := stash.NewClient(url, "", nil)
+	api := &recordingAPI{Client: client, probe: probe}
+	var logs logBuffer
+	base, stop := startPipeline(t, api, client, false, 0, &logs)
+	newFile := filepath.Join(dir, "looseclip-new.mp4")
+	copyFile(filepath.Join(media, "sample-f.mp4"), newFile)
+	waitFor(t, 60*time.Second, func() bool {
+		return strings.Contains(logs.String(), `msg="job finished" kind=identify`)
+	})
+	time.Sleep(3 * time.Second) // anything else the engine would send
+	waitFor(t, 30*time.Second, func() bool { return activeJobs(t, probe) == 0 })
+	_, rep := getStatus(t, base)
+	stop()
+
+	created := sceneByFile(t, probe, newFile)
+	if created == nil {
+		t.Fatal("new file not imported")
+	}
+	calls := api.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("calls = %+v, want one scan then one identify", calls)
+	}
+	if scan := calls[0]; scan.op != "scan" || !reflect.DeepEqual(scan.paths, []string{newFile}) {
+		t.Errorf("first call = %+v, want a scan of [%s] alone", scan, newFile)
+	}
+	if ident := calls[1]; ident.op != "identify" || ident.paths != nil || !reflect.DeepEqual(ident.sceneIDs, []string{created.ID}) {
+		t.Errorf("second call = %+v, want an identify of scene %s alone", ident, created.ID)
+	}
+	if rep.LastIdentify == nil || rep.LastIdentify.Status != stash.JobFinished || !reflect.DeepEqual(rep.LastIdentify.Paths, []string{newFile}) {
+		t.Errorf("last identify = %+v", rep.LastIdentify)
+	}
+	if !reflect.DeepEqual(created.Tags, []string{"looseclip"}) {
+		t.Errorf("new scene tags = %v, want [looseclip] (identify did not run on it)", created.Tags)
+	}
+	after := sceneByFile(t, probe, oldFile)
+	if after == nil || !reflect.DeepEqual(after, before) {
+		t.Errorf("old scene = %+v, want it untouched: %+v", after, before)
 	}
 }

@@ -125,17 +125,28 @@ func (h *harness) wantNoBatch(when string) {
 	}
 }
 
+// wantReady expects a batch of exactly the directories want.
 func (h *harness) wantReady(want ...string) {
 	h.t.Helper()
 	b := h.batch()
-	if !slices.Equal(b.Ready, want) || len(b.Removed) != 0 {
-		h.t.Fatalf("batch = %+v, want Ready %v and no removals", b, want)
+	if !slices.Equal(b.Ready, want) || len(b.Files) != 0 || len(b.Removed) != 0 {
+		h.t.Fatalf("batch = %+v, want Ready %v and nothing else", b, want)
+	}
+}
+
+// wantFiles expects a batch of exactly the files want.
+func (h *harness) wantFiles(want ...string) {
+	h.t.Helper()
+	b := h.batch()
+	slices.Sort(want)
+	if !slices.Equal(b.Files, want) || len(b.Ready) != 0 || len(b.Removed) != 0 {
+		h.t.Fatalf("batch = %+v, want Files %v and nothing else", b, want)
 	}
 }
 
 func TestGrowingFileNotReadyUntilStable(t *testing.T) {
 	h := newHarness(t, nil)
-	dir := h.mkdir("in")
+	h.mkdir("in")
 	f := h.write("in/a.mkv", 10)
 	h.event(fsnotify.Create, f)
 
@@ -149,12 +160,12 @@ func TestGrowingFileNotReadyUntilStable(t *testing.T) {
 	h.at(10 * time.Second) // stable for 10s
 	h.wantNoBatch("stable 10s")
 	h.at(5 * time.Second) // stable for 15s
-	h.wantReady(dir)
+	h.wantFiles(f)
 }
 
 func TestQuietWindowGatesReadiness(t *testing.T) {
 	h := newHarness(t, nil)
-	dir := h.mkdir("in")
+	h.mkdir("in")
 	f := h.write("in/a.mkv", 10)
 	h.event(fsnotify.Create, f)
 	h.at(20 * time.Second) // stable 20s but only 20s quiet
@@ -163,20 +174,22 @@ func TestQuietWindowGatesReadiness(t *testing.T) {
 	h.at(29 * time.Second)
 	h.wantNoBatch("29s quiet")
 	h.at(time.Second)
-	h.wantReady(dir)
+	h.wantFiles(f)
 }
 
 func TestBurstInOneDirGivesOneBatch(t *testing.T) {
 	h := newHarness(t, nil)
-	dir := h.mkdir("in")
+	h.mkdir("in")
+	var files []string
 	for i := 0; i < 50; i++ {
 		f := h.write(filepath.Join("in", "f"+string(rune('a'+i%26))+string(rune('a'+i/26))+".jpg"), 5)
 		h.event(fsnotify.Create, f)
 		h.event(fsnotify.Write, f)
+		files = append(files, f)
 		h.clock.advance(100 * time.Millisecond)
 	}
 	h.at(30 * time.Second)
-	h.wantReady(dir)
+	h.wantFiles(files...)
 	h.at(time.Minute)
 	h.wantNoBatch("after the batch")
 }
@@ -199,7 +212,7 @@ func TestNewDirTreeIsOneUnit(t *testing.T) {
 
 func TestCapFiresForNeverSettlingFile(t *testing.T) {
 	h := newHarness(t, nil)
-	dir := h.mkdir("in")
+	h.mkdir("in")
 	f := h.write("in/slow.mkv", 1)
 	h.event(fsnotify.Create, f)
 	for elapsed := time.Duration(0); elapsed < 30*time.Minute-10*time.Second; elapsed += 10 * time.Second {
@@ -210,7 +223,7 @@ func TestCapFiresForNeverSettlingFile(t *testing.T) {
 	}
 	h.write("in/slow.mkv", 1)
 	h.at(10 * time.Second) // 30 min since the first event
-	h.wantReady(dir)
+	h.wantFiles(f)
 }
 
 func TestIgnoredNamesProduceNothing(t *testing.T) {
@@ -380,13 +393,63 @@ func TestUndeliveredBatchesMerge(t *testing.T) {
 	h := newHarness(t, nil)
 	a := h.mkdir("a")
 	b := h.mkdir("b")
-	h.event(fsnotify.Create, h.write("a/1.mkv", 5))
+	h.event(fsnotify.Create, a)
 	h.at(30 * time.Second) // fills the channel
-	h.event(fsnotify.Create, h.write("b/1.mkv", 5))
+	h.event(fsnotify.Create, b)
+	loose := h.write("loose.mkv", 5)
+	h.event(fsnotify.Create, loose)
 	h.at(30 * time.Second) // channel full: held in the outbox
 	h.wantReady(a)
 	h.at(time.Second)
-	h.wantReady(b)
+	if got := h.batch(); !slices.Equal(got.Ready, []string{b}) || !slices.Equal(got.Files, []string{loose}) {
+		t.Fatalf("merged batch = %+v, want Ready [%s] and Files [%s]", got, b, loose)
+	}
+}
+
+// TestLooseFilesInExistingDirAreFiles covers files dropped straight into a
+// directory that was there before them (a library root): the batch names
+// the files, never the directory, so the rest of it is not rescanned. A
+// directory created while watching next to them is still one unit.
+func TestLooseFilesInExistingDirAreFiles(t *testing.T) {
+	h := newHarness(t, nil)
+	h.write("old.mkv", 5) // already there, unchanged
+	a := h.write("a.mkv", 5)
+	b := h.write("b.mkv", 5)
+	h.event(fsnotify.Create, a)
+	h.event(fsnotify.Create, b)
+	release := h.mkdir("release")
+	h.write("release/r.mkv", 5)
+	h.event(fsnotify.Create, release)
+	h.at(30 * time.Second)
+	got := h.batch()
+	if !slices.Equal(got.Ready, []string{release}) || !slices.Equal(got.Files, []string{a, b}) || len(got.Removed) != 0 {
+		t.Fatalf("batch = %+v, want Ready [%s] and Files [%s %s]", got, release, a, b)
+	}
+
+	// Later loose files in the directory created above are files too,
+	// once it has been delivered.
+	c := h.write("release/c.mkv", 5)
+	h.event(fsnotify.Create, c)
+	h.at(30 * time.Second)
+	h.wantFiles(c)
+
+	// A loose file that vanishes before it settles is dropped.
+	gone := h.write("gone.mkv", 5)
+	h.event(fsnotify.Create, gone)
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	h.at(30 * time.Second)
+	h.wantNoBatch("vanished loose file")
+}
+
+func TestBatchMergeDropsFilesUnderReadyDirs(t *testing.T) {
+	var b Batch
+	b.merge(nil, []string{"/lib/new/a.mkv", "/lib/x.mkv"}, nil)
+	b.merge([]string{"/lib/new"}, []string{"/lib/new2.mkv"}, nil)
+	if !slices.Equal(b.Ready, []string{"/lib/new"}) || !slices.Equal(b.Files, []string{"/lib/new2.mkv", "/lib/x.mkv"}) {
+		t.Fatalf("batch = %+v", b)
+	}
 }
 
 func TestWatchLimitIsReported(t *testing.T) {

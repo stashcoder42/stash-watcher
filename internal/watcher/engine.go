@@ -1,14 +1,18 @@
 // Package watcher watches directory trees and reports, per directory, when
 // the files changed in it have finished being written. It knows nothing about
 // stash: it takes root paths and a Filter, and emits Batches of ready
-// directories and of directories that lost files or subdirectories.
+// directories, of ready files, and of directories that lost files or
+// subdirectories.
 //
 // A directory is ready when it has had no events for Timings.Quiet and every
 // changed file in it has kept the same size and mtime for Timings.Settle, or
 // when Timings.MaxWait has passed since its first event. Events inside a
 // directory that was itself created while watching count towards that new
-// directory, so a copied-in tree is one unit. Removals are reported apart from
-// changes and are never turned into scans of anything else.
+// directory, so a copied-in tree is one unit. A directory that existed before
+// its changes (a library root, say) is not the unit: its changed files are
+// reported one by one, so a loose file dropped into a big directory does not
+// make the consumer rescan the whole directory. Removals are reported apart
+// from changes and are never turned into scans of anything else.
 package watcher
 
 import (
@@ -35,11 +39,16 @@ type realClock struct{}
 
 func (realClock) Now() time.Time { return time.Now() }
 
-// Batch is one delivery from the engine. Ready and Removed are each sorted,
-// with paths under another path in the same list dropped.
+// Batch is one delivery from the engine. Ready, Files and Removed are each
+// sorted, with paths under another path in the same list dropped; Files
+// also drops files under a Ready directory.
 type Batch struct {
-	// Ready are directories whose changes have settled (or hit MaxWait).
+	// Ready are directories created while watching whose changes have
+	// settled (or hit MaxWait).
 	Ready []string
+	// Files are changed files that have settled (or hit MaxWait) directly in
+	// a directory that existed before them.
+	Files []string
 	// Removed are the directories to check for deleted files: each
 	// directory that was deleted or renamed away, and the directory that
 	// held each deleted or renamed-away file. A removed path the engine was
@@ -47,7 +56,14 @@ type Batch struct {
 	Removed []string
 }
 
-func (b Batch) empty() bool { return len(b.Ready) == 0 && len(b.Removed) == 0 }
+func (b Batch) empty() bool { return len(b.Ready) == 0 && len(b.Files) == 0 && len(b.Removed) == 0 }
+
+// merge adds ready directories, files and removed directories to b.
+func (b *Batch) merge(ready, files, removed []string) {
+	b.Ready = collapse(append(b.Ready, ready...))
+	b.Files = DropUnder(collapse(append(b.Files, files...)), b.Ready)
+	b.Removed = collapse(append(b.Removed, removed...))
+}
 
 // Options configure an Engine.
 type Options struct {
@@ -110,7 +126,8 @@ type Engine struct {
 type group struct {
 	first, last time.Time
 	// newDir marks a directory created while watching: events anywhere
-	// under it belong to it.
+	// under it belong to it, and it is delivered as a directory. Any other
+	// group holds only files directly in its directory, and delivers them.
 	newDir bool
 	files  map[string]*fileState
 }
@@ -350,7 +367,7 @@ func (e *Engine) dropPending(path string) {
 
 // tick re-checks every pending directory at time now and delivers what is ready.
 func (e *Engine) tick(now time.Time) {
-	var ready []string
+	var ready, files []string
 	for key, g := range e.groups {
 		stable := true
 		for path, st := range g.files {
@@ -375,17 +392,21 @@ func (e *Engine) tick(now time.Time) {
 			if capped && !stable {
 				e.log.Warn("directory never settled; scanning at max wait", "dir", key, "waited", now.Sub(g.first))
 			}
-			ready = append(ready, key)
+			if g.newDir {
+				ready = append(ready, key)
+			} else {
+				files = slices.AppendSeq(files, maps.Keys(g.files))
+			}
 			delete(e.groups, key)
 		}
 	}
-	e.outbox.Ready = collapse(append(e.outbox.Ready, ready...))
-
+	var removed []string
 	if len(e.removed) > 0 &&
 		(now.Sub(e.removedLast) >= e.timings.Quiet || now.Sub(e.removedFirst) >= e.timings.MaxWait) {
-		e.outbox.Removed = collapse(append(e.outbox.Removed, slices.Collect(maps.Keys(e.removed))...))
+		removed = slices.Collect(maps.Keys(e.removed))
 		clear(e.removed)
 	}
+	e.outbox.merge(ready, files, removed)
 	e.deliver()
 }
 
@@ -396,7 +417,7 @@ func (e *Engine) deliver() {
 	}
 	select {
 	case e.out <- e.outbox:
-		e.log.Debug("batch ready", "ready", e.outbox.Ready, "removed", e.outbox.Removed)
+		e.log.Debug("batch ready", "ready", e.outbox.Ready, "files", e.outbox.Files, "removed", e.outbox.Removed)
 		e.outbox = Batch{}
 	default:
 	}
@@ -500,7 +521,7 @@ func (e *Engine) publish() {
 		Watching:        e.watching,
 		Roots:           slices.Clone(e.roots),
 		WatchedDirs:     len(e.watched),
-		PendingDirs:     len(e.groups) + len(e.outbox.Ready),
+		PendingDirs:     len(e.groups) + len(e.outbox.Ready) + len(e.outbox.Files),
 		PendingRemovals: len(e.removed) + len(e.outbox.Removed),
 		Events:          e.events,
 		WatchLimitHit:   e.limitHit,

@@ -51,11 +51,13 @@ stash:
     excludevideo: false
 YAML
 
-# Four clips with different content, so stash fingerprints them apart.
+# Six clips with different content, so stash fingerprints them apart.
 ffmpeg -loglevel error -f lavfi -i "testsrc=duration=2:size=160x120:rate=10" -pix_fmt yuv420p "$WORK/media/sample.mp4"
 ffmpeg -loglevel error -f lavfi -i "testsrc=duration=3:size=160x120:rate=10" -pix_fmt yuv420p "$WORK/media/sample-b.mp4"
 ffmpeg -loglevel error -f lavfi -i "smptebars=duration=2:size=160x120:rate=10" -pix_fmt yuv420p "$WORK/media/sample-c.mp4"
 ffmpeg -loglevel error -f lavfi -i "testsrc2=duration=2:size=160x120:rate=10" -pix_fmt yuv420p "$WORK/media/sample-d.mp4"
+ffmpeg -loglevel error -f lavfi -i "rgbtestsrc=duration=2:size=160x120:rate=10" -pix_fmt yuv420p "$WORK/media/sample-e.mp4"
+ffmpeg -loglevel error -f lavfi -i "testsrc=duration=4:size=160x120:rate=10" -pix_fmt yuv420p "$WORK/media/sample-f.mp4"
 
 stash_pid() { pgrep -f "[s]tash --config $CFG" || true; }
 stop_stash() {
